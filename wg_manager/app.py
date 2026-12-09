@@ -2,18 +2,36 @@
 
 from __future__ import annotations
 
+import asyncio
+import csv
+import io
 import os
+import secrets
+import time
+import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__, config as cfg
+from .auth import (
+    OIDCConfig,
+    authorization_url,
+    discovery,
+    email_allowed,
+    exchange_code,
+    make_session,
+    new_pkce,
+    oidc_enabled,
+    read_session,
+    verify_id_token,
+)
 from .config import Peer, ServerSettings
-from .keys import generate_keypair, generate_preshared_key, public_key
+from .keys import generate_keypair, generate_preshared_key
 from .store import Store
 from .wireguard import read_status
 
@@ -21,16 +39,69 @@ WEB_DIR = Path(__file__).parent / "web"
 
 DB_PATH = os.environ.get("WG_MANAGER_DB", str(Path.home() / ".wg_manager" / "manager.db"))
 ADMIN_TOKEN = os.environ.get("WG_ADMIN_TOKEN", "")
+POLL_SECONDS = max(10, int(os.environ.get("WG_QUOTA_POLL_SECONDS", "60")))
 
 store = Store(DB_PATH)
-app = FastAPI(title="global-vpn manager", version=__version__)
+
+# In-memory store for in-flight OIDC logins (state -> code_verifier, expiry).
+_oauth_states: dict[str, tuple[str, float]] = {}
 
 
-def _require_auth(authorization: str | None = Header(default=None)) -> None:
-    if not ADMIN_TOKEN:
+def _enforce_quotas() -> None:
+    """Sample wg counters, accumulate usage, and disable peers past quota."""
+    settings = store.get_settings()
+    if not settings.private_key:
         return
-    if authorization != f"Bearer {ADMIN_TOKEN}":
-        raise HTTPException(status_code=401, detail="unauthorized")
+    _, statuses = read_status(settings.interface)
+    if not statuses:
+        return
+    for peer in store.list_peers():
+        status = statuses.get(peer.public_key)
+        if not status:
+            continue
+        store.record_sample(peer.peer_id, status.rx_bytes, status.tx_bytes)
+        if peer.quota_gb and peer.quota_used_bytes >= int(peer.quota_gb * 1024 ** 3):
+            store.update_peer(peer.peer_id, enabled=False)
+            store.log("quota_exceeded", f"{peer.name} exceeded {peer.quota_gb} GB")
+
+
+async def _quota_poller() -> None:
+    while True:
+        await asyncio.sleep(POLL_SECONDS)
+        try:
+            await asyncio.to_thread(_enforce_quotas)
+        except Exception:  # noqa: BLE001 - keep the poller alive
+            pass
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    task = asyncio.create_task(_quota_poller())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+app = FastAPI(title="global-vpn manager", version=__version__, lifespan=lifespan)
+
+
+def _require_auth(
+    request: Request, authorization: str | None = Header(default=None)
+) -> None:
+    # 1) static admin token (bearer)
+    if ADMIN_TOKEN and authorization == f"Bearer {ADMIN_TOKEN}":
+        return
+    # 2) signed session cookie or bearer session token
+    candidate = request.cookies.get("wg_session")
+    if not candidate and authorization and authorization.startswith("Bearer "):
+        candidate = authorization[7:]
+    if candidate and read_session(candidate):
+        return
+    # 3) no auth configured at all -> open (dev only)
+    if not ADMIN_TOKEN and not oidc_enabled():
+        return
+    raise HTTPException(status_code=401, detail="unauthorized")
 
 
 def _settings() -> ServerSettings:
@@ -50,6 +121,65 @@ def _mask(value: str) -> str:
     return "********" if value else ""
 
 
+# ---------- auth / OIDC ----------------------------------------------
+@app.get("/api/auth/config")
+def auth_config():
+    return {
+        "oidc_enabled": oidc_enabled(),
+        "token_auth": bool(ADMIN_TOKEN),
+        "authenticated": False,  # recomputed client-side from status codes
+    }
+
+
+@app.get("/auth/login")
+def login():
+    config = OIDCConfig.from_env()
+    if not config:
+        raise HTTPException(status_code=400, detail="OIDC is not configured")
+    meta = discovery(config)
+    state = secrets.token_urlsafe(24)
+    verifier, challenge = new_pkce()
+    _oauth_states[state] = (verifier, time.time() + 600)
+    return RedirectResponse(authorization_url(config, meta, state, challenge))
+
+
+@app.get("/auth/callback")
+def callback(code: str, state: str):
+    config = OIDCConfig.from_env()
+    if not config or state not in _oauth_states:
+        raise HTTPException(status_code=400, detail="invalid state")
+    verifier, expiry = _oauth_states.pop(state)
+    if time.time() > expiry:
+        raise HTTPException(status_code=400, detail="login expired")
+    meta = discovery(config)
+    tokens = exchange_code(config, meta, code, verifier)
+    claims = verify_id_token(tokens["id_token"], meta, config)
+    email = claims.get("email", "")
+    if not email_allowed(email):
+        raise HTTPException(status_code=403, detail="identity not allowed")
+    session = make_session(email)
+    resp = RedirectResponse("/")
+    resp.set_cookie("wg_session", session, httponly=True, samesite="lax", max_age=8 * 3600)
+    store.log("login", email)
+    return resp
+
+
+@app.get("/auth/logout")
+def logout():
+    resp = RedirectResponse("/")
+    resp.delete_cookie("wg_session")
+    return resp
+
+
+@app.get("/api/me")
+def me(request: Request, authorization: str | None = Header(default=None)):
+    candidate = request.cookies.get("wg_session")
+    if not candidate and authorization and authorization.startswith("Bearer "):
+        candidate = authorization[7:]
+    subject = read_session(candidate) if candidate else None
+    return {"subject": subject, "oidc_enabled": oidc_enabled()}
+
+
 # ---------- settings -------------------------------------------------
 class SettingsUpdate(BaseModel):
     interface: str | None = None
@@ -61,7 +191,7 @@ class SettingsUpdate(BaseModel):
     client_allowed_ips: str | None = None
     post_up: str | None = None
     post_down: str | None = None
-    private_key: str | None = None  # "********" keeps the current key
+    private_key: str | None = None
 
 
 @app.get("/api/settings", dependencies=[Depends(_require_auth)])
@@ -105,6 +235,9 @@ class PeerCreate(BaseModel):
     notes: str = ""
     use_preshared_key: bool = True
     tags: list[str] = []
+    rx_limit_mbps: float = 0
+    tx_limit_mbps: float = 0
+    quota_gb: float = 0
 
 
 class PeerUpdate(BaseModel):
@@ -115,6 +248,10 @@ class PeerUpdate(BaseModel):
     notes: str | None = None
     enabled: bool | None = None
     tags: list[str] | None = None
+    rx_limit_mbps: float | None = None
+    tx_limit_mbps: float | None = None
+    quota_gb: float | None = None
+    quota_used_bytes: int | None = None
 
 
 def _peer_view(peer: Peer, status=None) -> dict:
@@ -131,8 +268,32 @@ def _peer_view(peer: Peer, status=None) -> dict:
         "notes": peer.notes,
         "tags": peer.tags,
         "created_at": peer.created_at,
+        "rx_limit_mbps": peer.rx_limit_mbps,
+        "tx_limit_mbps": peer.tx_limit_mbps,
+        "quota_gb": peer.quota_gb,
+        "quota_used_bytes": peer.quota_used_bytes,
         "status": status,
     }
+
+
+def _build_peer(settings: ServerSettings, payload: PeerCreate, used: list[str]) -> Peer:
+    address = cfg.next_peer_address(settings, used)
+    keypair = generate_keypair()
+    return Peer(
+        name=payload.name,
+        public_key=keypair.public,
+        private_key=keypair.private,
+        address=address,
+        allowed_ips=payload.allowed_ips,
+        endpoint=payload.endpoint,
+        preshared_key=generate_preshared_key() if payload.use_preshared_key else "",
+        persistent_keepalive=payload.persistent_keepalive,
+        notes=payload.notes,
+        tags=payload.tags,
+        rx_limit_mbps=payload.rx_limit_mbps,
+        tx_limit_mbps=payload.tx_limit_mbps,
+        quota_gb=payload.quota_gb,
+    )
 
 
 @app.get("/api/peers", dependencies=[Depends(_require_auth)])
@@ -165,25 +326,10 @@ def create_peer(payload: PeerCreate):
     if any(p.name == payload.name for p in existing):
         raise HTTPException(status_code=400, detail="peer name already exists")
     used = [settings.address] + [p.address for p in existing]
-    address = cfg.next_peer_address(settings, used)
-    keypair = generate_keypair()
-    peer = Peer(
-        name=payload.name,
-        public_key=keypair.public,
-        private_key=keypair.private,
-        address=address,
-        allowed_ips=payload.allowed_ips,
-        endpoint=payload.endpoint,
-        preshared_key=generate_preshared_key() if payload.use_preshared_key else "",
-        persistent_keepalive=payload.persistent_keepalive,
-        notes=payload.notes,
-        tags=payload.tags,
-    )
-    created = store.add_peer(peer)
-    return _peer_view(created)
+    return _peer_view(store.add_peer(_build_peer(settings, payload, used)))
 
 
-@app.get("/api/peers/{peer_id}", dependencies=[Depends(_require_auth)])
+@app.get("/api/peers/{peer_id:int}", dependencies=[Depends(_require_auth)])
 def get_peer(peer_id: int):
     peer = store.get_peer(peer_id)
     if not peer:
@@ -191,7 +337,7 @@ def get_peer(peer_id: int):
     return _peer_view(peer)
 
 
-@app.put("/api/peers/{peer_id}", dependencies=[Depends(_require_auth)])
+@app.put("/api/peers/{peer_id:int}", dependencies=[Depends(_require_auth)])
 def update_peer(peer_id: int, payload: PeerUpdate):
     if not store.get_peer(peer_id):
         raise HTTPException(status_code=404, detail="peer not found")
@@ -199,7 +345,7 @@ def update_peer(peer_id: int, payload: PeerUpdate):
     return _peer_view(updated)  # type: ignore[arg-type]
 
 
-@app.delete("/api/peers/{peer_id}", dependencies=[Depends(_require_auth)])
+@app.delete("/api/peers/{peer_id:int}", dependencies=[Depends(_require_auth)])
 def delete_peer(peer_id: int):
     if not store.get_peer(peer_id):
         raise HTTPException(status_code=404, detail="peer not found")
@@ -207,7 +353,7 @@ def delete_peer(peer_id: int):
     return {"ok": True}
 
 
-@app.post("/api/peers/{peer_id}/rotate", dependencies=[Depends(_require_auth)])
+@app.post("/api/peers/{peer_id:int}/rotate", dependencies=[Depends(_require_auth)])
 def rotate_peer_key(peer_id: int):
     peer = store.get_peer(peer_id)
     if not peer:
@@ -223,7 +369,22 @@ def rotate_peer_key(peer_id: int):
     return _peer_view(peer)  # type: ignore[arg-type]
 
 
-@app.get("/api/peers/{peer_id}/config", dependencies=[Depends(_require_auth)])
+@app.post("/api/peers/{peer_id:int}/reset-usage", dependencies=[Depends(_require_auth)])
+def reset_peer_usage(peer_id: int):
+    if not store.get_peer(peer_id):
+        raise HTTPException(status_code=404, detail="peer not found")
+    store.update_peer(peer_id, quota_used_bytes=0)
+    return {"ok": True}
+
+
+@app.get("/api/peers/{peer_id:int}/usage", dependencies=[Depends(_require_auth)])
+def peer_usage(peer_id: int, limit: int = 100):
+    if not store.get_peer(peer_id):
+        raise HTTPException(status_code=404, detail="peer not found")
+    return store.samples(peer_id, limit)
+
+
+@app.get("/api/peers/{peer_id:int}/config", dependencies=[Depends(_require_auth)])
 def download_peer_config(peer_id: int):
     peer = store.get_peer(peer_id)
     if not peer:
@@ -235,6 +396,101 @@ def download_peer_config(peer_id: int):
         text,
         media_type="application/x-wireguard",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ---------- bulk import / export -------------------------------------
+class BulkImport(BaseModel):
+    rows: list[dict]
+    dry_run: bool = True
+
+
+def _parse_bulk(rows: list[dict]) -> list[dict]:
+    parsed = []
+    for i, row in enumerate(rows, 1):
+        name = str(row.get("name") or row.get("名称") or "").strip()
+        error = None
+        if not name:
+            error = "missing name"
+        try:
+            rx = float(row.get("rx_limit_mbps") or 0)
+            tx = float(row.get("tx_limit_mbps") or 0)
+            quota = float(row.get("quota_gb") or 0)
+        except (TypeError, ValueError):
+            error = error or "invalid numeric field"
+            rx = tx = quota = 0
+        parsed.append(
+            {
+                "row": i,
+                "name": name,
+                "allowed_ips": str(row.get("allowed_ips") or "").strip(),
+                "notes": str(row.get("notes") or "").strip(),
+                "rx_limit_mbps": rx,
+                "tx_limit_mbps": tx,
+                "quota_gb": quota,
+                "error": error,
+            }
+        )
+    return parsed
+
+
+@app.post("/api/peers/import", dependencies=[Depends(_require_auth)])
+def import_peers(payload: BulkImport):
+    settings = _ensure_server_key(_settings())
+    existing = store.list_peers()
+    parsed = _parse_bulk(payload.rows)
+    names = {p.name for p in existing}
+    for item in parsed:
+        if item["name"] in names:
+            item["error"] = "name already exists"
+        names.add(item["name"])
+
+    if payload.dry_run:
+        return {"dry_run": True, "rows": parsed, "would_create": sum(1 for r in parsed if not r["error"])}
+
+    used = [settings.address] + [p.address for p in existing]
+    created = []
+    for item in parsed:
+        if item["error"]:
+            continue
+        mini = PeerCreate(
+            name=item["name"],
+            allowed_ips=item["allowed_ips"],
+            notes=item["notes"],
+            rx_limit_mbps=item["rx_limit_mbps"],
+            tx_limit_mbps=item["tx_limit_mbps"],
+            quota_gb=item["quota_gb"],
+        )
+        peer = _build_peer(settings, mini, used)
+        used.append(peer.address)
+        created.append(store.add_peer(peer).name)
+    store.log("bulk_import", f"created {len(created)} peers")
+    return {"dry_run": False, "created": created, "skipped": sum(1 for r in parsed if r["error"])}
+
+
+@app.post("/api/peers/import-csv", dependencies=[Depends(_require_auth)])
+async def import_peers_csv(request: Request, dry_run: bool = True):
+    body = (await request.body()).decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(body))
+    rows = [dict(r) for r in reader]
+    return import_peers(BulkImport(rows=rows, dry_run=dry_run))
+
+
+@app.get("/api/peers/export", dependencies=[Depends(_require_auth)])
+def export_configs():
+    settings = _ensure_server_key(_settings())
+    peers = store.list_peers()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("server/wg0.conf", cfg.render_server_config(settings, peers))
+        archive.writestr("server/traffic-rules.sh", cfg.render_traffic_rules(settings, peers))
+        for peer in peers:
+            safe = peer.name.replace("/", "_").replace(" ", "_")
+            archive.writestr(f"clients/{safe}.conf", cfg.render_client_config(settings, peer))
+    return Response(
+        buffer.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="global-vpn-configs.zip"'},
     )
 
 
@@ -250,6 +506,15 @@ def download_server_config():
     )
 
 
+@app.get("/api/server/traffic-rules", dependencies=[Depends(_require_auth)])
+def download_traffic_rules():
+    settings = _ensure_server_key(_settings())
+    up = cfg.render_traffic_rules(settings, store.list_peers())
+    down = cfg.render_traffic_rules_down(settings)
+    return {"up": up, "down": down}
+
+
+# ---------- misc ------------------------------------------------------
 @app.get("/api/audit", dependencies=[Depends(_require_auth)])
 def audit_log(limit: int = 50):
     return store.audit_log(limit)

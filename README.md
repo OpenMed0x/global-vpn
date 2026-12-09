@@ -19,6 +19,9 @@
 - 一键生成 wg-quick 兼容的服务端 `wg0.conf` 与每个客户端的 `.conf`
 - 支持站点到站点：可为 Peer 配置身后网段（`AllowedIPs`），实现多分支互通
 - `wg show` 状态解析：握手时间、上下行流量（只读，无需 root）
+- **流量限速与配额**：按 Peer 设置上下行限速（生成 Linux `tc` 规则）与流量配额，后台定时采样累计，超限自动禁用
+- **批量导入 / 导出**：CSV 或 JSON 批量创建 Peer（带预览校验），一键打包导出全部配置（ZIP）
+- **OIDC / SSO 接入**：标准授权码 + PKCE 流程，JWKS 验签，邮箱/域名白名单，兼容企业 IdP（Keycloak、Okta、Azure AD 等）
 - REST API + Web 管理界面 + 审计日志
 - SQLite 持久化，单文件部署
 
@@ -27,9 +30,10 @@
 ```
 wg_manager/
 ├── keys.py         # Curve25519 密钥生成/校验
-├── config.py       # 服务端/客户端配置渲染、IP 分配
-├── store.py        # SQLite 持久化（settings / peers / audit）
+├── config.py       # 配置渲染、IP 分配、tc 限速规则
+├── store.py        # SQLite 持久化（settings / peers / traffic_samples / audit）
 ├── wireguard.py    # wg show dump 状态解析
+├── auth.py         # OIDC 授权码+PKCE、JWKS 验签、签名会话
 ├── app.py          # FastAPI REST API
 ├── __main__.py     # CLI 启动入口
 └── web/            # 管理界面（HTML/CSS/JS）
@@ -50,6 +54,22 @@ python -m wg_manager --host 127.0.0.1 --port 9000
 ```
 
 浏览器打开 `http://127.0.0.1:9000`，输入令牌即可管理。若需从其他机器访问管理界面，请把 `--host` 设为内网地址，并务必配置令牌 + 反向代理 HTTPS。
+
+#### 接入企业 SSO（可选）
+
+以 Keycloak / Okta / Azure AD 等支持 OIDC 的 IdP 为例，在 IdP 中注册一个 confidential client，回调地址填 `https://你的域名/auth/callback`，然后设置环境变量：
+
+```bash
+export WG_OIDC_ISSUER='https://idp.example.com/realms/corp'   # issuer URL
+export WG_OIDC_CLIENT_ID='wg-manager'
+export WG_OIDC_CLIENT_SECRET='客户端密钥'
+export WG_OIDC_REDIRECT_URI='https://vpn.example.com/auth/callback'
+export WG_SESSION_SECRET='另一个长随机字符串'               # 会话签名密钥
+export WG_OIDC_ALLOWED_DOMAINS='example.com, corp.io'         # 允许登录的邮箱域（可选）
+# 或精确白名单：export WG_OIDC_ALLOWED_EMAILS='alice@example.com,bob@example.com'
+```
+
+设置 `WG_OIDC_ISSUER` 等四项后即启用 SSO。UI 顶部会显示「SSO 已启用」，未登录用户可通过 `/auth/login` 跳转 IdP 登录。未配置白名单时任何通过 IdP 认证的身份都可访问；建议至少配置域名白名单。静态令牌（`WG_ADMIN_TOKEN`）与 SSO 可以并存，二者任一通过即可。
 
 ### 典型部署流程（远程办公 / 多分支）
 
@@ -91,6 +111,19 @@ sudo systemctl enable wg-quick@wg0   # 开机自启
 
 为每个分支网关创建 Peer，在「额外网段」填写其后方网段（如分支 A：`192.168.10.0/24`）。服务端 `AllowedIPs` 会自动包含该网段，分支间即可通过中心网关互通。各分支网关同样需要开启 `ip_forward` 并配置相应 NAT/路由。
 
+### 流量限速与配额
+
+在添加/编辑 Peer 时可设置下行/上行限速（Mbit/s）和流量配额（GB）：
+
+- 限速通过 Linux `tc` 实现：下行用 ingress police，上行用 HTB，按 Peer 隧道 IP 匹配，不影响其他流量。在 Web 界面「查看限速规则」获取片段，将其加入服务端设置的 PostUp/PostDown（或直接写入 `/etc/wireguard/wg0.conf`）
+- 配额通过后台每 60 秒采样 `wg show` 计数器累计（可通过 `WG_QUOTA_POLL_SECONDS` 调整）。首次采样作为基线不计入；超过配额的 Peer 会被自动禁用并记录审计日志，可在界面手动「重置用量」后重新启用
+- 每个 Peer 的「用量」按钮可查看最近 20 次采样记录
+
+### 批量导入与导出
+
+- **导入**：Web 界面粘贴 CSV（表头 `name,allowed_ips,notes,rx_limit_mbps,tx_limit_mbps,quota_gb`）或 JSON 数组，先「预览」校验再「确认导入」。重复名称、非法数字会被标记并跳过
+- **导出**：「导出全部配置 (ZIP)」打包服务端 `wg0.conf`、限速脚本和全部客户端配置，便于批量分发或备份
+
 ### REST API
 
 | 方法 | 路径 | 说明 |
@@ -101,11 +134,20 @@ sudo systemctl enable wg-quick@wg0   # 开机自启
 | GET/POST | `/api/peers` | 列出/创建 Peer |
 | GET/PUT/DELETE | `/api/peers/{id}` | 详情/更新/删除 |
 | POST | `/api/peers/{id}/rotate` | 轮换 Peer 密钥 |
+| POST | `/api/peers/{id}/reset-usage` | 重置配额用量 |
+| GET | `/api/peers/{id}/usage` | 流量采样历史 |
 | GET | `/api/peers/{id}/config` | 下载客户端配置 |
+| POST | `/api/peers/import` | 批量导入（JSON，`dry_run` 预览） |
+| POST | `/api/peers/import-csv` | 批量导入（CSV 文本） |
+| GET | `/api/peers/export` | 导出全部配置为 ZIP |
 | GET | `/api/server/config` | 下载服务端 wg0.conf |
+| GET | `/api/server/traffic-rules` | 获取限速规则片段 |
 | GET | `/api/audit` | 审计日志 |
+| GET | `/api/auth/config` | 认证方式信息（`oidc_enabled` / `token_auth`） |
+| GET | `/api/me` | 当前登录身份 |
+| GET | `/auth/login` · `/auth/callback` · `/auth/logout` | OIDC 登录流程 |
 
-除 `/api/health` 外，若设置了 `WG_ADMIN_TOKEN`，所有接口都要求 `Authorization: Bearer <token>`。
+除 `/api/health` 外，接口要求静态令牌 `Authorization: Bearer <token>` 或有效的 SSO 会话（二者任一）。未配置任何认证时接口开放（仅限本地开发）。
 
 ### 安全建议
 
@@ -149,7 +191,7 @@ pytest -q wg_manager/tests  # WireGuard 管理平台测试
 
 - [x] WireGuard 密钥管理与配置生成
 - [x] Web 管理界面与状态监控
-- [ ] Peer 流量限速与配额
-- [ ] 配置模板与批量导入
-- [ ] OAuth/SSO 接入管理界面
+- [x] Peer 流量限速与配额
+- [x] 配置模板与批量导入/导出
+- [x] OAuth/SSO 接入管理界面
 - [ ] 移动端配置二维码

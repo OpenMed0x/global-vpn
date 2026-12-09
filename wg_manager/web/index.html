@@ -13,6 +13,7 @@
     <div><h1>global-vpn</h1><p>WireGuard 网络管理平台</p></div>
   </div>
   <div class="header-meta">
+    <span id="identity" class="badge"></span>
     <span id="auth-status" class="badge"></span>
     <span id="api-status" class="badge">连接中…</span>
   </div>
@@ -54,22 +55,27 @@
       <button onclick="saveSettings()">保存设置</button>
       <button class="danger ghost" onclick="regenServerKey()">重新生成服务端密钥</button>
       <a class="btn" href="/api/server/config" download>下载 wg0.conf</a>
+      <button class="ghost" onclick="showTrafficRules()">查看限速规则</button>
+      <a class="btn" href="/api/peers/export" download>导出全部配置 (ZIP)</a>
     </div>
   </section>
 
   <section class="card">
     <div class="section-head"><h2>Peers（客户端）</h2><button onclick="loadPeers()">刷新状态</button></div>
-    <div class="add-peer">
-      <input id="p-name" placeholder="名称，如 alice-macbook">
-      <input id="p-allowed" placeholder="额外网段（可选），如 192.168.1.0/24">
-      <input id="p-notes" placeholder="备注（可选）">
+    <div class="grid peer-form">
+      <label>名称<input id="p-name" placeholder="名称，如 alice-macbook"></label>
+      <label>额外网段<input id="p-allowed" placeholder="如 192.168.1.0/24"></label>
+      <label>备注<input id="p-notes" placeholder="备注（可选）"></label>
+      <label>下行限速 Mbit/s（0=不限）<input id="p-rx" type="number" value="0" min="0"></label>
+      <label>上行限速 Mbit/s（0=不限）<input id="p-tx" type="number" value="0" min="0"></label>
+      <label>配额 GB（0=不限）<input id="p-quota" type="number" value="0" min="0" step="0.5"></label>
       <label class="check"><input type="checkbox" id="p-psk" checked> PresharedKey</label>
-      <button onclick="addPeer()">添加 Peer</button>
+      <label>&nbsp;<button onclick="addPeer()">添加 Peer</button></label>
     </div>
     <div class="table-wrap">
       <table>
         <thead><tr>
-          <th>名称</th><th>地址</th><th>公钥</th><th>最近握手</th><th>流量 ↓ / ↑</th><th>状态</th><th>操作</th>
+          <th>名称</th><th>地址</th><th>流量 ↓ / ↑</th><th>配额</th><th>限速 ↓/↑</th><th>握手</th><th>状态</th><th>操作</th>
         </tr></thead>
         <tbody id="peer-body"></tbody>
       </table>
@@ -77,10 +83,28 @@
   </section>
 
   <section class="card">
+    <div class="section-head"><h2>批量导入</h2><button class="ghost" onclick="loadAudit()">刷新日志</button></div>
+    <p class="muted">粘贴 CSV（表头：name,allowed_ips,notes,rx_limit_mbps,tx_limit_mbps,quota_gb）或 JSON 数组，先预览再确认。</p>
+    <textarea id="bulk-input" rows="5" placeholder="name,allowed_ips,notes,rx_limit_mbps,tx_limit_mbps,quota_gb&#10;bob,,研发,10,20,50&#10;carol,192.168.5.0/24,分支网关,0,0,0"></textarea>
+    <div class="actions">
+      <button class="ghost" onclick="bulkImport(true)">预览</button>
+      <button onclick="bulkImport(false)">确认导入</button>
+    </div>
+    <div id="bulk-result" class="audit" style="margin-top:12px"></div>
+  </section>
+
+  <section class="card">
     <div class="section-head"><h2>审计日志</h2><button class="ghost" onclick="loadAudit()">刷新</button></div>
     <div id="audit-list" class="audit"></div>
   </section>
 </main>
+
+<div class="modal" id="modal" style="display:none">
+  <div class="modal-card">
+    <div class="section-head"><h2 id="modal-title">详情</h2><button class="ghost" onclick="closeModal()">关闭</button></div>
+    <pre id="modal-body"></pre>
+  </div>
+</div>
 
 <script src="/static/app.js"></script>
 </body>

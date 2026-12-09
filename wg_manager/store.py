@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
-from typing import Iterable
 
 from .config import Peer, ServerSettings
 
@@ -25,12 +24,7 @@ class Store:
     def _init(self) -> None:
         with self._connect() as conn:
             conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )
-                """
+                "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
             conn.execute(
                 """
@@ -61,6 +55,27 @@ class Store:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS traffic_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    peer_id INTEGER NOT NULL,
+                    sampled_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    rx_bytes INTEGER NOT NULL,
+                    tx_bytes INTEGER NOT NULL
+                )
+                """
+            )
+            # --- migrations for databases created before these columns existed ---
+            existing = {row["name"] for row in conn.execute("PRAGMA table_info(peers)")}
+            for column, definition in (
+                ("rx_limit_mbps", "REAL NOT NULL DEFAULT 0"),
+                ("tx_limit_mbps", "REAL NOT NULL DEFAULT 0"),
+                ("quota_gb", "REAL NOT NULL DEFAULT 0"),
+                ("quota_used_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE peers ADD COLUMN {column} {definition}")
 
     # ---- settings -----------------------------------------------------
     def get_settings(self) -> ServerSettings:
@@ -93,6 +108,7 @@ class Store:
     # ---- peers --------------------------------------------------------
     @staticmethod
     def _row_to_peer(row: sqlite3.Row) -> Peer:
+        keys = row.keys()
         return Peer(
             name=row["name"],
             public_key=row["public_key"],
@@ -107,6 +123,10 @@ class Store:
             peer_id=row["id"],
             created_at=row["created_at"],
             tags=json.loads(row["tags"] or "[]"),
+            rx_limit_mbps=row["rx_limit_mbps"] if "rx_limit_mbps" in keys else 0,
+            tx_limit_mbps=row["tx_limit_mbps"] if "tx_limit_mbps" in keys else 0,
+            quota_gb=row["quota_gb"] if "quota_gb" in keys else 0,
+            quota_used_bytes=row["quota_used_bytes"] if "quota_used_bytes" in keys else 0,
         )
 
     def list_peers(self) -> list[Peer]:
@@ -125,14 +145,16 @@ class Store:
                 """
                 INSERT INTO peers
                 (name, public_key, private_key, address, allowed_ips, endpoint,
-                 preshared_key, persistent_keepalive, enabled, notes, tags)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 preshared_key, persistent_keepalive, enabled, notes, tags,
+                 rx_limit_mbps, tx_limit_mbps, quota_gb, quota_used_bytes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     peer.name, peer.public_key, peer.private_key, peer.address,
                     peer.allowed_ips, peer.endpoint, peer.preshared_key,
                     peer.persistent_keepalive, int(peer.enabled), peer.notes,
-                    json.dumps(peer.tags),
+                    json.dumps(peer.tags), peer.rx_limit_mbps, peer.tx_limit_mbps,
+                    peer.quota_gb, peer.quota_used_bytes,
                 ),
             )
             peer_id = cursor.lastrowid
@@ -142,7 +164,8 @@ class Store:
     def update_peer(self, peer_id: int, **changes) -> Peer | None:
         allowed = {
             "name", "public_key", "private_key", "address", "allowed_ips",
-            "endpoint", "preshared_key", "persistent_keepalive", "enabled", "notes", "tags",
+            "endpoint", "preshared_key", "persistent_keepalive", "enabled", "notes",
+            "tags", "rx_limit_mbps", "tx_limit_mbps", "quota_gb", "quota_used_bytes",
         }
         fields = {k: v for k, v in changes.items() if k in allowed}
         if not fields:
@@ -164,6 +187,7 @@ class Store:
         peer = self.get_peer(peer_id)
         with self._connect() as conn:
             conn.execute("DELETE FROM peers WHERE id = ?", (peer_id,))
+            conn.execute("DELETE FROM traffic_samples WHERE peer_id = ?", (peer_id,))
         if peer:
             self.log("peer_removed", f"{peer.name} ({peer.address})")
 
@@ -171,6 +195,41 @@ class Store:
         with self._connect() as conn:
             rows = conn.execute("SELECT address FROM peers").fetchall()
         return [row["address"] for row in rows]
+
+    # ---- traffic accounting -------------------------------------------
+    def latest_sample(self, peer_id: int) -> tuple[int, int] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT rx_bytes, tx_bytes FROM traffic_samples WHERE peer_id = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (peer_id,),
+            ).fetchone()
+        return (row["rx_bytes"], row["tx_bytes"]) if row else None
+
+    def record_sample(self, peer_id: int, rx_bytes: int, tx_bytes: int) -> tuple[int, int]:
+        """Record a cumulative counter sample; return (rx_delta, tx_delta)."""
+        previous = self.latest_sample(peer_id)
+        rx_delta = max(0, rx_bytes - previous[0]) if previous else 0
+        tx_delta = max(0, tx_bytes - previous[1]) if previous else 0
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO traffic_samples(peer_id, rx_bytes, tx_bytes) VALUES (?, ?, ?)",
+                (peer_id, rx_bytes, tx_bytes),
+            )
+            conn.execute(
+                "UPDATE peers SET quota_used_bytes = quota_used_bytes + ? WHERE id = ?",
+                (rx_delta + tx_delta, peer_id),
+            )
+        return rx_delta, tx_delta
+
+    def samples(self, peer_id: int, limit: int = 100) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT sampled_at, rx_bytes, tx_bytes FROM traffic_samples "
+                "WHERE peer_id = ? ORDER BY id DESC LIMIT ?",
+                (peer_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     # ---- audit --------------------------------------------------------
     def log(self, action: str, detail: str) -> None:
