@@ -32,6 +32,7 @@ from .auth import (
 )
 from .config import Peer, ServerSettings
 from .keys import generate_keypair, generate_preshared_key
+from .qr import qr_data_uri, qr_svg
 from .store import Store
 from .wireguard import read_status
 
@@ -384,6 +385,24 @@ def peer_usage(peer_id: int, limit: int = 100):
     return store.samples(peer_id, limit)
 
 
+@app.get("/api/peers/{peer_id:int}/usage/chart", dependencies=[Depends(_require_auth)])
+def peer_usage_chart(peer_id: int, range: str = "1h"):
+    """Chart-ready usage series.
+
+    ``range`` selects how many recent samples to include: 1h / 6h / 24h / all.
+    Sampling cadence is WG_QUOTA_POLL_SECONDS (default 60s), so counts are
+    approximate wall-clock windows.
+    """
+    if not store.get_peer(peer_id):
+        raise HTTPException(status_code=404, detail="peer not found")
+    points = {"1h": 60, "6h": 360, "24h": 1440}.get(range, 100000)
+    series = store.usage_series(peer_id, points)
+    total_rx = sum(p["rx_delta"] for p in series)
+    total_tx = sum(p["tx_delta"] for p in series)
+    return {"range": range, "points": len(series), "total_rx_bytes": total_rx,
+            "total_tx_bytes": total_tx, "series": series}
+
+
 @app.get("/api/peers/{peer_id:int}/config", dependencies=[Depends(_require_auth)])
 def download_peer_config(peer_id: int):
     peer = store.get_peer(peer_id)
@@ -397,6 +416,42 @@ def download_peer_config(peer_id: int):
         media_type="application/x-wireguard",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.get("/api/peers/{peer_id:int}/qrcode", dependencies=[Depends(_require_auth)])
+def peer_qrcode(peer_id: int, format: str = "svg", download: bool = False):
+    """Return the client config as a scannable QR (svg/png) for mobile apps."""
+    peer = store.get_peer(peer_id)
+    if not peer:
+        raise HTTPException(status_code=404, detail="peer not found")
+    settings = _ensure_server_key(_settings())
+    text = cfg.render_client_config(settings, peer)
+    safe = peer.name.replace("/", "_").replace(" ", "_")
+
+    if format == "png":
+        from .qr import qr_png_bytes
+        headers = {"Content-Disposition": f'attachment; filename="{safe}.png"'} if download else {}
+        return Response(qr_png_bytes(text), media_type="image/png", headers=headers)
+
+    svg = qr_svg(text)
+    headers = {"Content-Disposition": f'attachment; filename="{safe}.svg"'} if download else {}
+    return Response(svg, media_type="image/svg+xml", headers=headers)
+
+
+@app.get("/api/peers/{peer_id:int}/qrdata", dependencies=[Depends(_require_auth)])
+def peer_qrdata(peer_id: int):
+    """JSON payload with an inline data URI + config text for the web modal."""
+    peer = store.get_peer(peer_id)
+    if not peer:
+        raise HTTPException(status_code=404, detail="peer not found")
+    settings = _ensure_server_key(_settings())
+    text = cfg.render_client_config(settings, peer)
+    return {
+        "peer_id": peer_id,
+        "name": peer.name,
+        "uri": qr_data_uri(text),
+        "config": text,
+    }
 
 
 # ---------- bulk import / export -------------------------------------
@@ -486,7 +541,9 @@ def export_configs():
         archive.writestr("server/traffic-rules.sh", cfg.render_traffic_rules(settings, peers))
         for peer in peers:
             safe = peer.name.replace("/", "_").replace(" ", "_")
-            archive.writestr(f"clients/{safe}.conf", cfg.render_client_config(settings, peer))
+            text = cfg.render_client_config(settings, peer)
+            archive.writestr(f"clients/{safe}.conf", text)
+            archive.writestr(f"qrcodes/{safe}.svg", qr_svg(text))
     return Response(
         buffer.getvalue(),
         media_type="application/zip",

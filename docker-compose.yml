@@ -1,0 +1,32 @@
+services:
+  wg-manager:
+    build: .
+    image: global-vpn/wg-manager:latest
+    container_name: wg-manager
+    restart: unless-stopped
+    ports:
+      - "9000:9000"
+    environment:
+      # Required in production: set a long random token and/or OIDC below.
+      WG_ADMIN_TOKEN: "${WG_ADMIN_TOKEN:-}"
+      WG_BIND_HOST: "0.0.0.0"
+      WG_BIND_PORT: "9000"
+      WG_MANAGER_DB: "/data/manager.db"
+      WG_QUOTA_POLL_SECONDS: "60"
+      # Optional OIDC / SSO:
+      # WG_OIDC_ISSUER: "https://idp.example.com/realms/corp"
+      # WG_OIDC_CLIENT_ID: "wg-manager"
+      # WG_OIDC_CLIENT_SECRET: "..."
+      # WG_OIDC_REDIRECT_URI: "https://vpn.example.com/auth/callback"
+      # WG_OIDC_ALLOWED_DOMAINS: "example.com"
+    volumes:
+      - wg-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  wg-data:

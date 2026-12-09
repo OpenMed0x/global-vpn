@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "global-vpn-wg-manager"
+version = "0.2.0"
+description = "WireGuard network manager with REST API, Web UI, quotas, SSO and mobile QR onboarding"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "OpenMed0x/global-vpn" }]
+dependencies = [
+  "cryptography>=42.0",
+  "fastapi>=0.110",
+  "uvicorn>=0.27",
+  "httpx>=0.27",
+  "segno>=1.6",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[project.scripts]
+wg-manager = "wg_manager.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["wg_manager"]
+
+# Include the web UI's html/css/js assets in the wheel.
+artifacts = ["wg_manager/web/*.html", "wg_manager/web/*.css", "wg_manager/web/*.js"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/wg_manager",
+  "/global_vpn",
+  "/tests",
+  "/examples",
+  "/requirements.txt",
+  "/README.md",
+  "/LICENSE",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["wg_manager/tests", "tests"]

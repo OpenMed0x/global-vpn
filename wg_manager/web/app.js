@@ -107,8 +107,9 @@ async function loadPeers() {
       <td>${st.last_handshake ? esc(st.last_handshake.replace('T',' ').slice(0,19)) : '<span class="muted">从未</span>'}</td>
       <td><span class="status-dot ${online ? 'on' : 'off'}"></span>${p.enabled ? (online ? '在线' : '离线') : '已禁用'}</td>
       <td><div class="row-actions">
+        <button class="small ghost" onclick="showQR(${p.id}, '${esc(p.name)}')">二维码</button>
         <button class="small ghost" onclick="downloadConfig(${p.id})">配置</button>
-        <button class="small ghost" onclick="viewUsage(${p.id})">用量</button>
+        <button class="small ghost" onclick="viewUsage(${p.id}, '${esc(p.name)}')">流量图</button>
         <button class="small ghost" onclick="editLimits(${p.id},${p.rx_limit_mbps},${p.tx_limit_mbps},${p.quota_gb})">限额</button>
         <button class="small ghost" onclick="rotateKey(${p.id})">换密钥</button>
         <button class="small ghost" onclick="togglePeer(${p.id},${!p.enabled})">${p.enabled ? '禁用' : '启用'}</button>
@@ -152,13 +153,106 @@ async function editLimits(id, rx, tx, quota) {
   } catch (e) { toast(e.message, true); }
 }
 
-async function viewUsage(id) {
+// ---------- mobile QR ----------
+async function showQR(id, name) {
   try {
-    const samples = await api(`/api/peers/${id}/usage?limit=20`);
-    if (!samples.length) return showModal('流量用量', '暂无采样记录（配额统计由后台定时采样）。');
-    const lines = samples.map(s => `${s.sampled_at}  ↓${fmtBytes(s.rx_bytes)}  ↑${fmtBytes(s.tx_bytes)}`).join('\n');
-    showModal('流量采样（最近 20 次）', lines);
+    const data = await api(`/api/peers/${id}/qrdata`);
+    document.getElementById('qr-title').textContent = `扫码导入 · ${name}`;
+    document.getElementById('qr-image').innerHTML = `<img src="${data.uri}" alt="WireGuard QR">`;
+    const pid = id;
+    document.getElementById('qr-actions').innerHTML =
+      `<a class="btn" href="/api/peers/${pid}/qrcode?format=png&download=1" onclick="return authDownload(this)">下载 PNG</a>` +
+      `<button class="ghost" onclick="copyText(document.getElementById('qr-config').value)">复制配置文本</button>`;
+    // hidden textarea holding config for copy
+    let ta = document.getElementById('qr-config');
+    if (!ta) { ta = document.createElement('textarea'); ta.id = 'qr-config'; ta.style.display = 'none'; document.body.appendChild(ta); }
+    ta.value = data.config;
+    document.getElementById('qr-modal').style.display = 'flex';
   } catch (e) { toast(e.message, true); }
+}
+function closeQR() { document.getElementById('qr-modal').style.display = 'none'; }
+
+// Add bearer token to direct-download links (fetch-based because <a> can't set headers).
+function authDownload(link) {
+  if (!token) return true; // cookie / no-auth mode: let the browser navigate
+  fetch(link.href, { headers: { Authorization: 'Bearer ' + token } })
+    .then(r => r.blob())
+    .then(blob => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      const cd = 'qr-' + link.href.match(/peers\/(\d+)/)?.[1] + '.png';
+      a.download = cd; a.click(); URL.revokeObjectURL(a.href);
+    })
+    .catch(e => toast(e.message, true));
+  return false;
+}
+
+// ---------- traffic chart ----------
+let currentChartPeer = null;
+let currentChartName = '';
+async function viewUsage(id, name) {
+  currentChartPeer = id;
+  currentChartName = name || ('Peer ' + id);
+  document.getElementById('chart-title').textContent = `流量趋势 · ${currentChartName}`;
+  document.getElementById('chart-modal').style.display = 'flex';
+  await loadChart(id, '1h');
+}
+function closeChart() { document.getElementById('chart-modal').style.display = 'none'; }
+
+async function loadChart(id, range) {
+  if (id == null) return;
+  try {
+    const data = await api(`/api/peers/${id}/usage/chart?range=${range}`);
+    document.querySelectorAll('.range-btn').forEach(b => b.classList.toggle('active', b.dataset.range === range));
+    document.getElementById('chart-summary').innerHTML =
+      `<div class="stat"><span class="label">下行合计</span><strong class="rx">↓ ${fmtBytes(data.total_rx_bytes)}</strong></div>` +
+      `<div class="stat"><span class="label">上行合计</span><strong class="tx">↑ ${fmtBytes(data.total_tx_bytes)}</strong></div>` +
+      `<div class="stat"><span class="label">采样点</span><strong>${data.points}</strong></div>`;
+    document.getElementById('chart-canvas').innerHTML = renderChart(data.series);
+    document.getElementById('chart-note').textContent = data.points
+      ? '每个点为采样间隔内的增量流量（后台定时采样，默认每 60 秒一次）。'
+      : '暂无采样记录；启动服务端并产生流量后，后台会定时采样。';
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderChart(series) {
+  if (!series || series.length < 2) return '<div class="muted center" style="padding:40px 0">至少需要 2 个采样点才能绘制趋势图</div>';
+  const W = 720, H = 300, pad = { l: 56, r: 16, t: 16, b: 34 };
+  const plotW = W - pad.l - pad.r, plotH = H - pad.t - pad.b;
+  const rx = series.map(s => s.rx_delta), tx = series.map(s => s.tx_delta);
+  const max = Math.max(1, ...rx, ...tx);
+  const n = series.length;
+  const xAt = i => pad.l + (n === 1 ? 0 : (i / (n - 1)) * plotW);
+  const yAt = v => pad.t + plotH - (v / max) * plotH;
+
+  // horizontal grid + y labels
+  let grid = '';
+  for (let g = 0; g <= 4; g++) {
+    const val = (max / 4) * g, y = yAt(val);
+    grid += `<line x1="${pad.l}" y1="${y}" x2="${W - pad.r}" y2="${y}" class="grid-line"/>`;
+    grid += `<text x="${pad.l - 8}" y="${y + 4}" text-anchor="end" class="axis-label">${fmtBytes(Math.round(val))}</text>`;
+  }
+  // x labels: first / middle / last
+  const idxs = [...new Set([0, Math.floor((n - 1) / 2), n - 1])];
+  idxs.forEach(i => {
+    const label = series[i].time.slice(11, 16);
+    const anchor = i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle');
+    grid += `<text x="${xAt(i)}" y="${H - 10}" text-anchor="${anchor}" class="axis-label">${label}</text>`;
+  });
+
+  const path = arr => arr.map((v, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+  const area = arr => `${path(arr)} L${xAt(n - 1).toFixed(1)},${(pad.t + plotH).toFixed(1)} L${xAt(0).toFixed(1)},${(pad.t + plotH).toFixed(1)} Z`;
+
+  return `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" preserveAspectRatio="xMidYMid meet">
+    ${grid}
+    <path d="${area(rx)}" class="area-rx"/>
+    <path d="${area(tx)}" class="area-tx"/>
+    <path d="${path(rx)}" class="line-rx"/>
+    <path d="${path(tx)}" class="line-tx"/>
+    <circle cx="${xAt(n - 1)}" cy="${yAt(rx[n - 1])}" r="3.5" class="dot-rx"/>
+    <circle cx="${xAt(n - 1)}" cy="${yAt(tx[n - 1])}" r="3.5" class="dot-tx"/>
+  </svg>
+  <div class="chart-legend"><span class="rx">● 下行 ↓</span><span class="tx">● 上行 ↑</span></div>`;
 }
 
 async function rotateKey(id) {

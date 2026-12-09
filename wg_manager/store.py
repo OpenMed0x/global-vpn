@@ -231,6 +231,30 @@ class Store:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def usage_series(self, peer_id: int, limit: int = 100) -> list[dict]:
+        """Return a chronological series for charting.
+
+        Each point carries the cumulative counters plus per-interval deltas
+        (rx_delta / tx_delta). The first point has zero deltas because it is
+        only the baseline. ``sampled_at`` is rewritten to ISO-8601 with a
+        ``+00:00`` suffix for stable client-side parsing.
+        """
+        rows = list(reversed(self.samples(peer_id, limit)))
+        series: list[dict] = []
+        prev_rx = prev_tx = None
+        for row in rows:
+            stamp = row["sampled_at"].replace(" ", "T") + "+00:00"
+            rx, tx = row["rx_bytes"], row["tx_bytes"]
+            series.append({
+                "time": stamp,
+                "rx_bytes": rx,
+                "tx_bytes": tx,
+                "rx_delta": max(0, rx - prev_rx) if prev_rx is not None else 0,
+                "tx_delta": max(0, tx - prev_tx) if prev_tx is not None else 0,
+            })
+            prev_rx, prev_tx = rx, tx
+        return series
+
     # ---- audit --------------------------------------------------------
     def log(self, action: str, detail: str) -> None:
         with self._connect() as conn:

@@ -22,6 +22,9 @@
 - **流量限速与配额**：按 Peer 设置上下行限速（生成 Linux `tc` 规则）与流量配额，后台定时采样累计，超限自动禁用
 - **批量导入 / 导出**：CSV 或 JSON 批量创建 Peer（带预览校验），一键打包导出全部配置（ZIP）
 - **OIDC / SSO 接入**：标准授权码 + PKCE 流程，JWKS 验签，邮箱/域名白名单，兼容企业 IdP（Keycloak、Okta、Azure AD 等）
+- **移动端二维码**：一键生成 WireGuard 官方 App 可扫描的二维码（SVG / PNG），手机扫码即可导入配置
+- **流量趋势图表**：按 1h / 6h / 24h / 全部查看每个 Peer 的上下行流量曲线（纯 SVG 绘制，无外部依赖）
+- **独立部署包**：提供 `pip` wheel（含 `wg-manager` 命令）与 Docker / Compose 一键部署
 - REST API + Web 管理界面 + 审计日志
 - SQLite 持久化，单文件部署
 
@@ -34,9 +37,19 @@ wg_manager/
 ├── store.py        # SQLite 持久化（settings / peers / traffic_samples / audit）
 ├── wireguard.py    # wg show dump 状态解析
 ├── auth.py         # OIDC 授权码+PKCE、JWKS 验签、签名会话
+├── qr.py           # 移动端配置二维码（segno，SVG/PNG）
 ├── app.py          # FastAPI REST API
-├── __main__.py     # CLI 启动入口
+├── __main__.py     # CLI 启动入口（wg-manager）
 └── web/            # 管理界面（HTML/CSS/JS）
+```
+
+项目根目录还提供了独立部署所需的打包文件：
+
+```
+pyproject.toml       # pip 打包（wg-manager 命令 + web 资源）
+Dockerfile           # 容器镜像（非 root、带健康检查）
+docker-compose.yml   # 一键启动 + 数据卷
+.dockerignore
 ```
 
 ### 安装与启动
@@ -117,7 +130,19 @@ sudo systemctl enable wg-quick@wg0   # 开机自启
 
 - 限速通过 Linux `tc` 实现：下行用 ingress police，上行用 HTB，按 Peer 隧道 IP 匹配，不影响其他流量。在 Web 界面「查看限速规则」获取片段，将其加入服务端设置的 PostUp/PostDown（或直接写入 `/etc/wireguard/wg0.conf`）
 - 配额通过后台每 60 秒采样 `wg show` 计数器累计（可通过 `WG_QUOTA_POLL_SECONDS` 调整）。首次采样作为基线不计入；超过配额的 Peer 会被自动禁用并记录审计日志，可在界面手动「重置用量」后重新启用
-- 每个 Peer 的「用量」按钮可查看最近 20 次采样记录
+- 每个 Peer 的「流量图」按钮可打开趋势图表，查看每个采样间隔内的增量流量
+
+### 移动端二维码
+
+在 Peer 列表点击「二维码」，弹窗显示二维码图片，用 **WireGuard 官方 App**（iOS / Android）扫描即可一键导入该客户端配置，无需手动传文件：
+
+- 二维码内容与下载的 `.conf` 完全一致（WireGuard App 原生支持扫描此格式）
+- 可下载 **PNG** 图片（便于打印/分享），也可「复制配置文本」手动粘贴
+- 「导出全部配置 (ZIP)」中也包含 `qrcodes/` 目录，每位 Peer 各一张 SVG
+
+### 流量趋势图表
+
+点击 Peer 的「流量图」打开趋势面板，以纯 SVG 绘制上下行流量曲线（蓝=下行、绿=上行），支持切换 **1 小时 / 6 小时 / 24 小时 / 全部** 时间范围，顶部汇总区间内下行、上行总量与采样点数。数据来自配额采样的同一批记录，无需额外组件；采样前图表会提示暂无数据。
 
 ### 批量导入与导出
 
@@ -136,7 +161,10 @@ sudo systemctl enable wg-quick@wg0   # 开机自启
 | POST | `/api/peers/{id}/rotate` | 轮换 Peer 密钥 |
 | POST | `/api/peers/{id}/reset-usage` | 重置配额用量 |
 | GET | `/api/peers/{id}/usage` | 流量采样历史 |
+| GET | `/api/peers/{id}/usage/chart?range=1h` | 图表数据（1h/6h/24h/all） |
 | GET | `/api/peers/{id}/config` | 下载客户端配置 |
+| GET | `/api/peers/{id}/qrcode?format=svg\|png&download=1` | 配置二维码（SVG/PNG，可下载） |
+| GET | `/api/peers/{id}/qrdata` | 二维码 data URI + 配置文本（供 Web 弹窗） |
 | POST | `/api/peers/import` | 批量导入（JSON，`dry_run` 预览） |
 | POST | `/api/peers/import-csv` | 批量导入（CSV 文本） |
 | GET | `/api/peers/export` | 导出全部配置为 ZIP |
@@ -148,6 +176,40 @@ sudo systemctl enable wg-quick@wg0   # 开机自启
 | GET | `/auth/login` · `/auth/callback` · `/auth/logout` | OIDC 登录流程 |
 
 除 `/api/health` 外，接口要求静态令牌 `Authorization: Bearer <token>` 或有效的 SSO 会话（二者任一）。未配置任何认证时接口开放（仅限本地开发）。
+
+### 独立部署
+
+管理平台可脱离源码目录，作为独立 Python 包或容器部署。
+
+**方式 A：pip 安装（推荐裸机 / VPS）**
+
+```bash
+# 从源码构建安装（wheel 已内置 web 资源与 wg-manager 命令）
+pip install .
+
+# 之后在任意目录运行
+export WG_ADMIN_TOKEN='长随机字符串'
+export WG_MANAGER_DB="$HOME/.wg_manager/manager.db"
+wg-manager --host 0.0.0.0 --port 9000
+# 也可用环境变量： WG_BIND_HOST=0.0.0.0 WG_BIND_PORT=9000 wg-manager
+```
+
+也可上传到私有 PyPI 后 `pip install global-vpn-wg-manager`。
+
+**方式 B：Docker / Compose**
+
+```bash
+# 设置令牌后一键启动（数据在 wg-data 卷中持久化）
+export WG_ADMIN_TOKEN='长随机字符串'
+docker compose up -d --build
+
+# 健康检查
+curl http://127.0.0.1:9000/api/health
+```
+
+镜像以非 root 用户运行，默认监听 `0.0.0.0:9000`，数据库落在 `/data`。SSO、配额轮询等均可通过 `docker-compose.yml` 中的环境变量配置。生产环境请置于 HTTPS 反向代理之后。
+
+> 注意：管理平台负责生成配置与管理 Peer；实际 WireGuard 接口（`wg0`）运行在有公网 IP 的 Linux 主机上。容器仅承载管理界面与 API，需能访问同机/目标机的 `wg show`（或将状态采集交给对应主机）。
 
 ### 安全建议
 
@@ -179,8 +241,13 @@ curl --socks5 127.0.0.1:1080 https://example.com
 ## 测试
 
 ```bash
-pytest -q                 # SOCKS5 隧道测试
-pytest -q wg_manager/tests  # WireGuard 管理平台测试
+pytest -q                           # 全部测试（SOCKS5 + 管理平台，见 pyproject testpaths）
+# 或显式指定：
+pytest -q wg_manager/tests tests
+
+# 构建独立部署包
+pip install build
+python -m build --wheel            # 产物在 dist/，内置 web 资源
 ```
 
 ## 合规说明
@@ -194,4 +261,6 @@ pytest -q wg_manager/tests  # WireGuard 管理平台测试
 - [x] Peer 流量限速与配额
 - [x] 配置模板与批量导入/导出
 - [x] OAuth/SSO 接入管理界面
-- [ ] 移动端配置二维码
+- [x] 移动端配置二维码（SVG / PNG，官方 App 扫码导入）
+- [x] Peer 流量趋势图表（1h/6h/24h/all）
+- [x] 独立部署包（pip wheel + Docker/Compose）

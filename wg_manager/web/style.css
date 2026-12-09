@@ -116,6 +116,42 @@ textarea:focus { outline: none; border-color: var(--accent); }
   background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
   padding: 14px; overflow-x: auto; font-size: 12px; line-height: 1.6; color: var(--text);
 }
+/* ---------- QR modal ---------- */
+.modal-card.narrow { width: min(420px, 100%); text-align: center; }
+.modal-card.narrow p { text-align: center; }
+.qr-image {
+  display: flex; justify-content: center; align-items: center;
+  padding: 18px; margin: 8px 0;
+  background: #fff; border-radius: 12px;
+}
+.qr-image img { width: 100%; max-width: 300px; height: auto; image-rendering: pixelated; }
+.actions.center { justify-content: center; }
+
+/* ---------- traffic chart ---------- */
+.modal-card.wide { width: min(900px, 100%); }
+.range-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.chart-summary { display: flex; gap: 14px; flex-wrap: wrap; margin: 6px 0 14px; }
+.chart-summary .stat {
+  flex: 1; min-width: 120px; background: var(--bg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px 14px; display: flex; flex-direction: column; gap: 4px;
+}
+.chart-summary .label { color: var(--muted); font-size: 11px; }
+.chart-summary strong { font-size: 17px; }
+.chart-summary .rx, .chart-legend .rx { color: var(--accent); }
+.chart-summary .tx, .chart-legend .tx { color: var(--green); }
+.chart-canvas { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+.chart-svg { width: 100%; height: auto; display: block; }
+.chart-svg .grid-line { stroke: var(--line); stroke-width: 1; }
+.chart-svg .axis-label { fill: var(--muted); font-size: 11px; }
+.chart-svg .line-rx { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart-svg .line-tx { fill: none; stroke: var(--green); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart-svg .area-rx { fill: var(--accent); opacity: .12; }
+.chart-svg .area-tx { fill: var(--green); opacity: .12; }
+.chart-svg .dot-rx { fill: var(--accent); }
+.chart-svg .dot-tx { fill: var(--green); }
+.chart-legend { display: flex; gap: 18px; justify-content: center; margin-top: 10px; font-size: 12px; }
+.center { text-align: center; }
+
 @media (max-width: 800px) {
   .grid, .add-peer { grid-template-columns: 1fr; }
 }

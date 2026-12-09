@@ -106,6 +106,31 @@
   </div>
 </div>
 
+<div class="modal" id="qr-modal" style="display:none">
+  <div class="modal-card narrow" id="qr-card">
+    <div class="section-head"><h2 id="qr-title">扫码导入</h2><button class="ghost" onclick="closeQR()">关闭</button></div>
+    <p class="muted">用 WireGuard 官方 App（iOS / Android）扫描二维码，即可一键导入此客户端配置。</p>
+    <div class="qr-image" id="qr-image"></div>
+    <div class="actions center" id="qr-actions"></div>
+  </div>
+</div>
+
+<div class="modal" id="chart-modal" style="display:none">
+  <div class="modal-card wide">
+    <div class="section-head"><h2 id="chart-title">流量趋势</h2><button class="ghost" onclick="closeChart()">关闭</button></div>
+    <div class="actions" style="margin-top:0">
+      <span class="muted">时间范围：</span>
+      <button class="small ghost range-btn" data-range="1h" onclick="loadChart(currentChartPeer, '1h')">1 小时</button>
+      <button class="small ghost range-btn" data-range="6h" onclick="loadChart(currentChartPeer, '6h')">6 小时</button>
+      <button class="small ghost range-btn" data-range="24h" onclick="loadChart(currentChartPeer, '24h')">24 小时</button>
+      <button class="small ghost range-btn" data-range="all" onclick="loadChart(currentChartPeer, 'all')">全部</button>
+    </div>
+    <div id="chart-summary" class="chart-summary"></div>
+    <div id="chart-canvas" class="chart-canvas"></div>
+    <p class="muted" id="chart-note"></p>
+  </div>
+</div>
+
 <script src="/static/app.js"></script>
 </body>
 </html>
