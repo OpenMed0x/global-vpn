@@ -354,3 +354,7 @@ python -m build --wheel            # 产物在 dist/，内置 web 资源
 - [x] 用户订阅与支付（年付 ¥200/$29、Stripe/支付宝/微信 + Mock 沙箱、额度与到期联动）
 - [x] 到期邮件提醒（7/3/1 天、SMTP/日志后端、去重）与管理员免费使用
 - [x] 日系清新风格 Web UI
+
+## 上线前检查清单
+
+功能开发已全部完成。代码之外的剩余工作——生产部署、真实支付/邮件/SSO 接入、运维备份与合规确认——已整理成可勾选清单，见 [`DEPLOYMENT_CHECKLIST.md`](DEPLOYMENT_CHECKLIST.md)。
