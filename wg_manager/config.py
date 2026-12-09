@@ -41,6 +41,7 @@ class Peer:
     tx_limit_mbps: float = 0
     quota_gb: float = 0  # 0 means unlimited
     quota_used_bytes: int = 0
+    customer_id: int | None = None  # owning subscriber (optional)
 
 
 def _comma_lines(values: Iterable[str]) -> str:

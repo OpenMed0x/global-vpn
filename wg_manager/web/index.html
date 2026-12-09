@@ -70,6 +70,7 @@
       <label>上行限速 Mbit/s（0=不限）<input id="p-tx" type="number" value="0" min="0"></label>
       <label>配额 GB（0=不限）<input id="p-quota" type="number" value="0" min="0" step="0.5"></label>
       <label class="check"><input type="checkbox" id="p-psk" checked> PresharedKey</label>
+      <label>所属客户（订阅）<select id="p-customer"><option value="">不关联（管理员）</option></select></label>
       <label>&nbsp;<button onclick="addPeer()">添加 Peer</button></label>
     </div>
     <div class="table-wrap">
@@ -96,6 +97,54 @@
   <section class="card">
     <div class="section-head"><h2>审计日志</h2><button class="ghost" onclick="loadAudit()">刷新</button></div>
     <div id="audit-list" class="audit"></div>
+  </section>
+
+  <section class="card" id="billing-section">
+    <div class="section-head">
+      <h2>订阅与账单</h2>
+      <button class="ghost" onclick="loadBilling()">刷新</button>
+    </div>
+    <div id="plan-banner" class="plan-banner"></div>
+
+    <div class="sub-grid">
+      <div>
+        <h3>客户</h3>
+        <div class="row">
+          <input id="c-email" type="text" placeholder="邮箱（必填）">
+          <input id="c-name" type="text" placeholder="名称">
+          <button onclick="addCustomer()">添加</button>
+        </div>
+        <div id="customer-list" class="customer-list" style="margin-top:12px"></div>
+      </div>
+      <div>
+        <h3>支付与订阅</h3>
+        <div class="grid" style="grid-template-columns:1fr 1fr">
+          <label>客户
+            <select id="pay-customer"></select>
+          </label>
+          <label>支付渠道
+            <select id="pay-provider" onchange="updatePayCurrency()"></select>
+          </label>
+        </div>
+        <div class="actions">
+          <button onclick="startCheckout()">创建支付</button>
+          <button class="ghost" onclick="grantSub()">手动开通</button>
+          <span class="muted" id="pay-hint"></span>
+        </div>
+        <div id="checkout-box" class="checkout-box" style="display:none"></div>
+      </div>
+    </div>
+
+    <div class="section-head" style="margin-top:22px">
+      <h3 style="margin:0">订阅记录</h3>
+    </div>
+    <div id="subscription-list" class="audit"></div>
+
+    <div class="section-head" style="margin-top:22px">
+      <h3 style="margin:0">支付记录</h3>
+      <span id="revenue-summary" class="muted"></span>
+    </div>
+    <div id="payment-list" class="audit"></div>
   </section>
 </main>
 

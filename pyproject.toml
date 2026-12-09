@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "global-vpn-wg-manager"
-version = "0.2.0"
-description = "WireGuard network manager with REST API, Web UI, quotas, SSO and mobile QR onboarding"
+version = "0.3.0"
+description = "WireGuard network manager with subscriptions and payments (Stripe/Alipay/WeChat), REST API, Web UI, quotas, SSO and mobile QR onboarding"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }

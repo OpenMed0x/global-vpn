@@ -122,6 +122,7 @@ async function loadPeers() {
 async function addPeer() {
   const name = document.getElementById('p-name').value.trim();
   if (!name) return toast('请输入名称', true);
+  const cust = document.getElementById('p-customer')?.value || '';
   const payload = {
     name,
     allowed_ips: document.getElementById('p-allowed').value.trim(),
@@ -129,7 +130,8 @@ async function addPeer() {
     rx_limit_mbps: Number(document.getElementById('p-rx').value) || 0,
     tx_limit_mbps: Number(document.getElementById('p-tx').value) || 0,
     quota_gb: Number(document.getElementById('p-quota').value) || 0,
-    use_preshared_key: document.getElementById('p-psk').checked
+    use_preshared_key: document.getElementById('p-psk').checked,
+    customer_id: cust ? Number(cust) : null
   };
   try {
     await api('/api/peers', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
@@ -319,6 +321,143 @@ async function loadAudit() {
     : '<div class="muted">暂无记录</div>';
 }
 
+// ---------- billing: subscriptions & payments ----------
+let planInfo = null;
+let providerInfo = null;
+
+function statusBadge(s) {
+  const map = {active:['有效','ok'], canceled:['已取消','warn'], expired:['已过期',''],
+               paid:['已支付','ok'], pending:['待支付','warn'], failed:['失败','']};
+  const [label, cls] = map[s] || [s || '—', ''];
+  return `<span class="badge ${cls}">${label}</span>`;
+}
+
+async function loadBilling() {
+  try {
+    const [plan, prov, customers, subs, payments, revenue] = await Promise.all([
+      api('/api/billing/plan'), api('/api/billing/providers'), api('/api/customers'),
+      api('/api/subscriptions'), api('/api/billing/payments'), api('/api/billing/revenue')
+    ]);
+    planInfo = plan; providerInfo = prov;
+
+    document.getElementById('plan-banner').innerHTML =
+      `<div><strong>${esc(plan.name)}</strong> · ¥${plan.cny.amount}/年 或 $${plan.usd.amount}/年 · ${plan.days} 天 · 每订阅最多 ${plan.peer_limit} 个 Peer</div>`;
+
+    // customer selects
+    const opts = '<option value="">— 请选择客户 —</option>' +
+      customers.map(c => `<option value="${c.id}">${esc(c.email)}${c.name ? ' · ' + esc(c.name) : ''}</option>`).join('');
+    document.getElementById('pay-customer').innerHTML = opts;
+    document.getElementById('p-customer').innerHTML =
+      '<option value="">不关联（管理员）</option>' +
+      customers.map(c => `<option value="${c.id}">${esc(c.email)}</option>`).join('');
+
+    // provider select
+    const psel = document.getElementById('pay-provider');
+    psel.innerHTML = prov.providers.filter(p => p.enabled)
+      .map(p => `<option value="${p.name}" data-currency="${p.currency}">${providerLabel(p.name)} · ${p.currency}</option>`).join('') ||
+      '<option value="">无可用支付渠道</option>';
+    updatePayCurrency();
+
+    // customer list
+    document.getElementById('customer-list').innerHTML = customers.length ? customers.map(c =>
+      `<div class="audit-item"><span class="action">${esc(c.email)}</span>` +
+      `<span>${c.name ? esc(c.name) + ' · ' : ''}${c.company ? esc(c.company) + ' · ' : ''}` +
+      `${statusBadge(c.subscription_status)} · ${c.peer_count} Peer</span>` +
+      `<span class="muted">${c.expires_at ? '至 ' + esc(c.expires_at.slice(0,10)) : ''}</span>` +
+      `<button class="small ghost danger" onclick="delCustomer(${c.id})">删除</button></div>`
+    ).join('') : '<div class="muted">还没有客户</div>';
+
+    // subscriptions
+    document.getElementById('subscription-list').innerHTML = subs.length ? subs.map(s =>
+      `<div class="audit-item"><time>${esc(s.email || '')}</time>` +
+      `<span>${statusBadge(s.status)}</span>` +
+      `<span>${esc(s.plan)} · ${esc(s.started_at.slice(0,10))} → ${esc(s.expires_at.slice(0,10))}</span>` +
+      (s.status === 'active' ? `<button class="small ghost" onclick="cancelSub(${s.id})">取消</button>` : '')
+    ).join('') : '<div class="muted">暂无订阅</div>';
+
+    // payments + revenue
+    const rev = Object.entries(revenue.by_currency).map(([cur, v]) =>
+      `${cur} ${(v.minor/100).toFixed(2)} (${v.count} 笔)`).join(' · ');
+    document.getElementById('revenue-summary').textContent = rev ? '已收：' + rev : '暂无收入';
+    document.getElementById('payment-list').innerHTML = payments.length ? payments.map(p =>
+      `<div class="audit-item"><time>${esc(p.created_at.slice(0,16).replace('T',' '))}</time>` +
+      `<span class="action">#${p.id} ${esc(p.provider)}</span>` +
+      `<span>${statusBadge(p.status)} · ${(p.amount_minor/100).toFixed(2)} ${esc(p.currency)}</span>` +
+      `<span class="muted">${esc(p.email || '')}</span></div>`
+    ).join('') : '<div class="muted">暂无支付记录</div>';
+  } catch (e) { toast(e.message, true); }
+}
+
+function providerLabel(name) {
+  return {mock:'沙箱 Mock', stripe:'Stripe', alipay:'支付宝', wechat:'微信支付'}[name] || name;
+}
+
+function updatePayCurrency() {
+  const sel = document.getElementById('pay-provider');
+  const opt = sel.options[sel.selectedIndex];
+  const cur = opt?.dataset?.currency || 'CNY';
+  const plan = planInfo;
+  const amount = cur === 'USD' ? (plan?.usd.amount ?? '?') : (plan?.cny.amount ?? '?');
+  document.getElementById('pay-hint').textContent =
+    `当前：${cur} ${amount} / 年${sel.value === 'mock' ? '（沙箱，无需真实付款）' : ''}`;
+}
+
+async function addCustomer() {
+  const email = document.getElementById('c-email').value.trim();
+  const name = document.getElementById('c-name').value.trim();
+  if (!email) return toast('请输入邮箱', true);
+  try {
+    await api('/api/customers', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({email, name})});
+    document.getElementById('c-email').value = '';
+    document.getElementById('c-name').value = '';
+    toast('客户已添加'); loadBilling(); loadPeers();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function delCustomer(id) {
+  if (!confirm('删除客户会解绑其 Peer 并删除订阅，确定？')) return;
+  try { await api(`/api/customers/${id}`, {method:'DELETE'}); toast('已删除'); loadBilling(); loadPeers(); }
+  catch (e) { toast(e.message, true); }
+}
+
+async function cancelSub(id) {
+  if (!confirm('取消该订阅？')) return;
+  try { await api(`/api/subscriptions/${id}/cancel`, {method:'POST'}); toast('已取消'); loadBilling(); }
+  catch (e) { toast(e.message, true); }
+}
+
+async function grantSub() {
+  const cid = document.getElementById('pay-customer').value;
+  if (!cid) return toast('请先选择客户', true);
+  try { await api(`/api/subscriptions/grant?customer_id=${cid}`, {method:'POST'}); toast('已手动开通一年订阅'); loadBilling(); }
+  catch (e) { toast(e.message, true); }
+}
+
+async function startCheckout() {
+  const cid = document.getElementById('pay-customer').value;
+  const provider = document.getElementById('pay-provider').value;
+  if (!cid) return toast('请先选择客户', true);
+  if (!provider) return toast('没有可用的支付渠道', true);
+  try {
+    const r = await api('/api/billing/checkout', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({customer_id: Number(cid), provider})});
+    const box = document.getElementById('checkout-box');
+    box.style.display = 'block';
+    if (r.qr_uri) {
+      box.innerHTML = `<h4>${providerLabel(provider)} 支付 ${r.amount} ${r.currency}</h4>` +
+        `<div class="qr-image" style="max-width:220px;margin:0 auto"><img src="${r.qr_uri}" alt="支付二维码"></div>` +
+        (r.checkout_url && r.checkout_url.startsWith('http')
+          ? `<p><a class="btn" href="${r.checkout_url}" target="_blank">打开支付页面</a></p>`
+          : `<p><a class="btn" href="${r.checkout_url}" target="_blank">打开沙箱支付页</a></p>`) +
+        `<p class="muted">订单 #${r.payment_id} · 状态：待支付。支付完成后刷新查看。</p>`;
+    } else {
+      box.innerHTML = `<p>前往支付：<a class="btn" href="${r.checkout_url}" target="_blank">打开支付页面</a></p>`;
+    }
+    loadBilling();
+  } catch (e) { toast(e.message, true); }
+}
+
 async function boot() {
   try {
     await api('/api/health');
@@ -330,7 +469,7 @@ async function boot() {
     document.getElementById('auth-status').textContent = auth.oidc_enabled ? 'SSO 已启用' : (auth.token_auth ? '令牌认证' : '无认证');
     document.getElementById('auth-status').className = 'badge ' + (auth.oidc_enabled ? 'ok' : 'warn');
     if (!token && !me.subject && auth.token_auth) document.getElementById('token-card').style.display = 'block';
-    await Promise.all([loadSettings(), loadPeers(), loadAudit()]);
+    await Promise.all([loadSettings(), loadPeers(), loadAudit(), loadBilling()]);
   } catch (e) {
     if (e.message !== '需要管理员令牌或登录') toast(e.message, true);
   }

@@ -10,6 +10,7 @@ import secrets
 import time
 import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -18,6 +19,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__, config as cfg
+from .billing import get_plan, minor_to_major, plan_view
+from .payments import (
+    available_providers,
+    default_currency,
+    expiry_from_now,
+    get_provider,
+)
 from .auth import (
     OIDCConfig,
     authorization_url,
@@ -48,6 +56,22 @@ store = Store(DB_PATH)
 _oauth_states: dict[str, tuple[str, float]] = {}
 
 
+def _enforce_subscriptions() -> None:
+    """Expire subscriptions past their date and disable their peers."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    expired = store.expire_subscriptions(now)
+    if not expired:
+        return
+    # Disable peers owned by customers whose subscriptions just expired.
+    for customer in store.list_customers():
+        if customer.get("subscription_status") == "active":
+            continue
+        for peer in store.list_peers():
+            if peer.customer_id == customer["id"] and peer.enabled:
+                store.update_peer(peer.peer_id, enabled=False)
+    store.log("subscriptions_expired", f"{expired} subscription(s) expired")
+
+
 def _enforce_quotas() -> None:
     """Sample wg counters, accumulate usage, and disable peers past quota."""
     settings = store.get_settings()
@@ -71,6 +95,10 @@ async def _quota_poller() -> None:
         await asyncio.sleep(POLL_SECONDS)
         try:
             await asyncio.to_thread(_enforce_quotas)
+        except Exception:  # noqa: BLE001 - keep the poller alive
+            pass
+        try:
+            await asyncio.to_thread(_enforce_subscriptions)
         except Exception:  # noqa: BLE001 - keep the poller alive
             pass
 
@@ -239,6 +267,7 @@ class PeerCreate(BaseModel):
     rx_limit_mbps: float = 0
     tx_limit_mbps: float = 0
     quota_gb: float = 0
+    customer_id: int | None = None
 
 
 class PeerUpdate(BaseModel):
@@ -273,6 +302,7 @@ def _peer_view(peer: Peer, status=None) -> dict:
         "tx_limit_mbps": peer.tx_limit_mbps,
         "quota_gb": peer.quota_gb,
         "quota_used_bytes": peer.quota_used_bytes,
+        "customer_id": peer.customer_id,
         "status": status,
     }
 
@@ -294,6 +324,7 @@ def _build_peer(settings: ServerSettings, payload: PeerCreate, used: list[str]) 
         rx_limit_mbps=payload.rx_limit_mbps,
         tx_limit_mbps=payload.tx_limit_mbps,
         quota_gb=payload.quota_gb,
+        customer_id=payload.customer_id,
     )
 
 
@@ -320,12 +351,32 @@ def list_peers():
     return result
 
 
+def _check_peer_entitlement(customer_id: int | None) -> None:
+    """If a peer is assigned to a customer, require an active subscription
+    and enforce the plan's peer limit. Unassigned peers are unaffected."""
+    if customer_id is None:
+        return
+    customer = store.get_customer(customer_id)
+    if not customer:
+        raise HTTPException(status_code=404, detail="customer not found")
+    if customer.get("status") != "active":
+        raise HTTPException(status_code=403, detail="customer is suspended")
+    sub = store.active_subscription(customer_id)
+    if not sub or sub.get("expires_at", "") < datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"):
+        raise HTTPException(status_code=402, detail="no active subscription")
+    limit = get_plan().peer_limit
+    current = sum(1 for p in store.list_peers() if p.customer_id == customer_id)
+    if current >= limit:
+        raise HTTPException(status_code=402, detail=f"peer limit ({limit}) reached for this subscription")
+
+
 @app.post("/api/peers", dependencies=[Depends(_require_auth)])
 def create_peer(payload: PeerCreate):
     settings = _ensure_server_key(_settings())
     existing = store.list_peers()
     if any(p.name == payload.name for p in existing):
         raise HTTPException(status_code=400, detail="peer name already exists")
+    _check_peer_entitlement(payload.customer_id)
     used = [settings.address] + [p.address for p in existing]
     return _peer_view(store.add_peer(_build_peer(settings, payload, used)))
 
@@ -569,6 +620,250 @@ def download_traffic_rules():
     up = cfg.render_traffic_rules(settings, store.list_peers())
     down = cfg.render_traffic_rules_down(settings)
     return {"up": up, "down": down}
+
+
+# ---------- billing: plan / providers ---------------------------------
+@app.get("/api/billing/plan", dependencies=[Depends(_require_auth)])
+def billing_plan():
+    return plan_view()
+
+
+@app.get("/api/billing/providers", dependencies=[Depends(_require_auth)])
+def billing_providers():
+    providers = available_providers()
+    return {
+        "providers": [
+            {"name": name, "enabled": enabled,
+             "currency": default_currency(name)}
+            for name, enabled in providers.items()
+        ],
+        "any_real": any(v for k, v in providers.items() if k != "mock"),
+    }
+
+
+# ---------- billing: customers ----------------------------------------
+class CustomerCreate(BaseModel):
+    email: str
+    name: str = ""
+    company: str = ""
+    notes: str = ""
+
+
+class CustomerUpdate(BaseModel):
+    email: str | None = None
+    name: str | None = None
+    company: str | None = None
+    notes: str | None = None
+    status: str | None = None
+
+
+@app.get("/api/customers", dependencies=[Depends(_require_auth)])
+def list_customers():
+    return store.list_customers()
+
+
+@app.post("/api/customers", dependencies=[Depends(_require_auth)])
+def create_customer(payload: CustomerCreate):
+    if not payload.email or "@" not in payload.email:
+        raise HTTPException(status_code=400, detail="valid email is required")
+    if store.find_customer_by_email(payload.email):
+        raise HTTPException(status_code=400, detail="email already exists")
+    return store.add_customer(payload.email, payload.name, payload.company, payload.notes)
+
+
+@app.get("/api/customers/{customer_id:int}", dependencies=[Depends(_require_auth)])
+def get_customer(customer_id: int):
+    customer = store.get_customer(customer_id)
+    if not customer:
+        raise HTTPException(status_code=404, detail="customer not found")
+    customer["subscription"] = store.active_subscription(customer_id)
+    customer["peers"] = [p.name for p in store.list_peers() if p.customer_id == customer_id]
+    return customer
+
+
+@app.put("/api/customers/{customer_id:int}", dependencies=[Depends(_require_auth)])
+def update_customer(customer_id: int, payload: CustomerUpdate):
+    if not store.get_customer(customer_id):
+        raise HTTPException(status_code=404, detail="customer not found")
+    changes = payload.model_dump(exclude_none=True)
+    if "email" in changes and "@" not in changes["email"]:
+        raise HTTPException(status_code=400, detail="valid email is required")
+    result = store.update_customer(customer_id, **changes)
+    store.log("customer_updated", f"customer={customer_id}")
+    return result
+
+
+@app.delete("/api/customers/{customer_id:int}", dependencies=[Depends(_require_auth)])
+def delete_customer(customer_id: int):
+    if not store.get_customer(customer_id):
+        raise HTTPException(status_code=404, detail="customer not found")
+    store.delete_customer(customer_id)
+    return {"ok": True}
+
+
+# ---------- billing: subscriptions ------------------------------------
+@app.get("/api/subscriptions", dependencies=[Depends(_require_auth)])
+def list_subscriptions():
+    return store.list_subscriptions()
+
+
+def _activate_subscription(payment: dict) -> dict | None:
+    """Idempotently grant a subscription for a paid payment."""
+    if payment["status"] != "paid":
+        return None
+    existing = store.find_payment_by_external(payment["provider"], payment.get("external_id", ""))
+    # Reuse active subscription if this payment already granted one.
+    for sub in store.list_subscriptions():
+        if sub.get("payment_id") == payment["id"]:
+            return store.get_subscription(sub["id"])
+    customer_id = payment["customer_id"]
+    if not store.get_customer(customer_id):
+        return None
+    plan = get_plan()
+    start, end = expiry_from_now(plan.days)
+    sub = store.add_subscription(customer_id, payment["plan"], start, end, payment["id"])
+    store.log("subscription_activated", f"customer={customer_id} until={end}")
+    return sub
+
+
+@app.post("/api/subscriptions/grant", dependencies=[Depends(_require_auth)])
+def grant_subscription(customer_id: int, days: int | None = None):
+    """Operator action: grant/renew a subscription without a payment (manual billing)."""
+    if not store.get_customer(customer_id):
+        raise HTTPException(status_code=404, detail="customer not found")
+    plan = get_plan()
+    start, end = expiry_from_now(days or plan.days)
+    sub = store.add_subscription(customer_id, plan.code, start, end)
+    return sub
+
+
+@app.post("/api/subscriptions/{subscription_id:int}/cancel", dependencies=[Depends(_require_auth)])
+def cancel_subscription(subscription_id: int):
+    sub = store.cancel_subscription(subscription_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="subscription not found")
+    return sub
+
+
+# ---------- billing: payments -----------------------------------------
+class CheckoutRequest(BaseModel):
+    customer_id: int
+    provider: str
+    currency: str | None = None
+
+
+@app.post("/api/billing/checkout", dependencies=[Depends(_require_auth)])
+def create_checkout(payload: CheckoutRequest, request: Request):
+    if not store.get_customer(payload.customer_id):
+        raise HTTPException(status_code=404, detail="customer not found")
+    provider = get_provider(payload.provider)
+    if not provider:
+        raise HTTPException(status_code=400, detail=f"provider '{payload.provider}' is not configured")
+    plan = get_plan()
+    currency = (payload.currency or default_currency(payload.provider)).upper()
+    if currency not in ("CNY", "USD"):
+        raise HTTPException(status_code=400, detail="currency must be CNY or USD")
+    amount = plan.amount_minor(currency)
+    payment = store.add_payment(payload.customer_id, plan.code, currency, amount, payload.provider)
+
+    base_url = str(request.base_url).rstrip("/")
+    checkout = provider.create_checkout(payment, plan, base_url)
+    store.update_payment_fields(payment["id"], external_id=checkout.external_id,
+                                checkout_url=checkout.checkout_url, qr_uri=checkout.qr_uri)
+    return {
+        "payment_id": payment["id"],
+        "provider": payload.provider,
+        "currency": currency,
+        "amount": minor_to_major(amount),
+        "checkout_url": checkout.checkout_url,
+        "qr_uri": checkout.qr_uri,
+        "status": "pending",
+    }
+
+
+@app.get("/api/billing/payments", dependencies=[Depends(_require_auth)])
+def list_payments(limit: int = 100):
+    return store.list_payments(limit)
+
+
+@app.get("/api/billing/payments/{payment_id:int}", dependencies=[Depends(_require_auth)])
+def get_payment(payment_id: int):
+    payment = store.get_payment(payment_id)
+    if not payment:
+        raise HTTPException(status_code=404, detail="payment not found")
+    return payment
+
+
+@app.get("/api/billing/revenue", dependencies=[Depends(_require_auth)])
+def revenue():
+    return store.revenue_summary()
+
+
+@app.get("/api/billing/pay/mock/{payment_id:int}", include_in_schema=False)
+def mock_pay_page(payment_id: int, token: str):
+    """Local sandbox checkout page: clicking confirm marks the payment paid."""
+    from fastapi.responses import HTMLResponse
+    provider = get_provider("mock")
+    if not provider.confirm(payment_id, token):  # type: ignore[attr-defined]
+        raise HTTPException(status_code=400, detail="invalid mock token")
+    payment = store.get_payment(payment_id)
+    if not payment:
+        raise HTTPException(status_code=404, detail="payment not found")
+    return HTMLResponse(
+        f"""<!doctype html><html><head><meta charset='utf-8'><title>模拟支付</title></head>
+        <body style='font-family:sans-serif;max-width:520px;margin:60px auto;text-align:center'>
+        <h2>沙箱模拟支付</h2>
+        <p>订单 #{payment_id} · {payment['amount_minor']/100:.2f} {payment['currency']}</p>
+        <form method='post' action='/api/billing/pay/mock/{payment_id}?token={token}'>
+        <button type='submit' style='padding:12px 24px;font-size:16px'>确认支付（模拟）</button>
+        </form></body></html>"""
+    )
+
+
+@app.post("/api/billing/pay/mock/{payment_id:int}", include_in_schema=False)
+def mock_pay_confirm(payment_id: int, token: str):
+    from fastapi.responses import HTMLResponse
+    provider = get_provider("mock")
+    if not provider.confirm(payment_id, token):  # type: ignore[attr-defined]
+        raise HTTPException(status_code=400, detail="invalid mock token")
+    payment = store.get_payment(payment_id)
+    if not payment:
+        raise HTTPException(status_code=404, detail="payment not found")
+    if payment["status"] != "paid":
+        store.mark_payment_paid(payment_id, f"mock-{payment_id}")
+        paid = store.get_payment(payment_id)
+        _activate_subscription(paid)  # type: ignore[arg-type]
+    return HTMLResponse(
+        """<!doctype html><html><head><meta charset='utf-8'><title>支付成功</title></head>
+        <body style='font-family:sans-serif;max-width:520px;margin:60px auto;text-align:center'>
+        <h2 style='color:#2ecc8f'>✓ 支付成功</h2>
+        <p>订阅已开通，可返回管理界面查看。</p>
+        <a href='/'>返回管理界面</a></body></html>"""
+    )
+
+
+@app.post("/api/billing/webhook/{provider}", include_in_schema=False)
+async def billing_webhook(provider: str, request: Request):
+    payload = await request.body()
+    headers = dict(request.headers)
+    provider_obj = get_provider(provider)
+    if not provider_obj:
+        raise HTTPException(status_code=400, detail="unknown provider")
+    try:
+        event = provider_obj.verify_webhook(payload, headers)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="invalid webhook signature")
+
+    if event.status == "paid" and event.external_id:
+        payment = store.find_payment_by_external(provider, event.external_id)
+        if payment and payment["status"] != "paid":
+            store.mark_payment_paid(payment["id"], event.external_id)
+            _activate_subscription(store.get_payment(payment["id"]))  # type: ignore[arg-type]
+        else:
+            store.log("webhook_unmatched", f"{provider} {event.external_id}")
+    else:
+        store.log("webhook_ignored", f"{provider} status={event.status}")
+    return {"received": True}
 
 
 # ---------- misc ------------------------------------------------------

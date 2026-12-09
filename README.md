@@ -25,6 +25,7 @@
 - **移动端二维码**：一键生成 WireGuard 官方 App 可扫描的二维码（SVG / PNG），手机扫码即可导入配置
 - **流量趋势图表**：按 1h / 6h / 24h / 全部查看每个 Peer 的上下行流量曲线（纯 SVG 绘制，无外部依赖）
 - **独立部署包**：提供 `pip` wheel（含 `wg-manager` 命令）与 Docker / Compose 一键部署
+- **用户订阅与支付**：年付订阅（¥200 / $29 可配置）、客户档案、按订阅限制 Peer 额度与到期自动停用；双通道收款——Stripe（美元）、支付宝 + 微信支付（人民币），另带 Mock 沙箱全流程可跑
 - REST API + Web 管理界面 + 审计日志
 - SQLite 持久化，单文件部署
 
@@ -38,6 +39,8 @@ wg_manager/
 ├── wireguard.py    # wg show dump 状态解析
 ├── auth.py         # OIDC 授权码+PKCE、JWKS 验签、签名会话
 ├── qr.py           # 移动端配置二维码（segno，SVG/PNG）
+├── billing.py      # 订阅套餐与定价（¥200 / $29，按分存储）
+├── payments.py     # 支付网关：Stripe / 支付宝 / 微信支付 / Mock + 签名验签
 ├── app.py          # FastAPI REST API
 ├── __main__.py     # CLI 启动入口（wg-manager）
 └── web/            # 管理界面（HTML/CSS/JS）
@@ -211,6 +214,54 @@ curl http://127.0.0.1:9000/api/health
 
 > 注意：管理平台负责生成配置与管理 Peer；实际 WireGuard 接口（`wg0`）运行在有公网 IP 的 Linux 主机上。容器仅承载管理界面与 API，需能访问同机/目标机的 `wg show`（或将状态采集交给对应主机）。
 
+### 用户订阅与支付
+
+面向"按客户收费、客户各自持有 Peer"的场景：管理员建立客户档案，客户通过订阅获得 Peer 额度；每份订阅默认有效期 365 天、最多 10 个 Peer（均可配置）。
+
+**套餐**：年付 ¥200.00（人民币）或等价 $29.00（美元）。可通过环境变量覆盖价格、天数与额度：
+
+```bash
+export WG_PLAN_CNY_YEAR_MINOR=20000   # 单位：分（20000 分 = ¥200）
+export WG_PLAN_USD_YEAR_MINOR=2900    # 单位：美分（2900 = $29）
+export WG_PLAN_DAYS=365
+export WG_PLAN_PEER_LIMIT=10
+```
+
+**工作方式**：给 Peer 指定「所属客户」后，创建该 Peer 会校验客户是否有未过期的有效订阅，并受额度上限约束；未关联客户的 Peer 不受影响。订阅到期后后台定时任务会自动将其名下 Peer 停用。也可由管理员「手动开通」（如线下收款后补录）。
+
+**支付渠道**（在管理界面「订阅与账单」里选择）：
+
+| 渠道 | 币种 | 启用所需环境变量 |
+| --- | --- | --- |
+| Mock（沙箱） | CNY | 无需配置，始终可用；点「确认支付（模拟）」即完成 |
+| Stripe | USD | `WG_STRIPE_SECRET_KEY`、`WG_STRIPE_WEBHOOK_SECRET`、`WG_STRIPE_SUCCESS_URL`、`WG_STRIPE_CANCEL_URL` |
+| 支付宝 | CNY | `WG_ALIPAY_APP_ID`、`WG_ALIPAY_PRIVATE_KEY`、`WG_ALIPAY_PUBLIC_KEY`、`WG_ALIPAY_NOTIFY_URL`、`WG_ALIPAY_RETURN_URL`（可选） |
+| 微信支付 | CNY | `WG_WECHAT_MCH_ID`、`WG_WECHAT_APP_ID`、`WG_WECHAT_SERIAL_NO`、`WG_WECHAT_PRIVATE_KEY`、`WG_WECHAT_API_V3_KEY`、`WG_WECHAT_PLATFORM_PUBLIC_KEY`、`WG_WECHAT_NOTIFY_URL` |
+
+真实渠道的密钥均为标准格式：
+
+- **Stripe**：secret key 以 `sk_` 开头；webhook 指向 `https://你的域名/api/billing/webhook/stripe`，事件选 `checkout.session.completed`
+- **支付宝**：私钥/公钥为 PKCS#8 / PEM 文本（可把换行写成 `\n`）；沙箱网关设 `WG_ALIPAY_GATEWAY=https://openapi-sandbox.dl.alipaydev.com/gateway.do`；异步通知 URL 设为 `/api/billing/webhook/alipay`
+- **微信支付 v3**：商户 API 私钥为 PEM，`WG_WECHAT_API_V3_KEY` 为 32 位 APIv3 密钥，平台公钥用于回调验签；通知 URL 设为 `/api/billing/webhook/wechat`
+
+支付成功后，webhook（或沙箱确认）会以订单号幂等地激活对应客户的订阅，重复回调不会重复开通。所有回调均做签名验签，验签失败返回 400。
+
+> 未配置任何真实渠道时，界面仅显示 Mock 沙箱，便于完整演示"建客户 → 下单 → 支付 → 开通 → 分配 Peer → 统计收入"全流程。真实收款请自行申请对应商户账号并填入上述密钥。
+
+相关 API：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/billing/plan` · `/api/billing/providers` | 套餐与可用支付渠道 |
+| GET/POST | `/api/customers` | 客户列表 / 创建 |
+| GET/PUT/DELETE | `/api/customers/{id}` | 客户详情 / 更新 / 删除 |
+| GET | `/api/subscriptions` | 订阅记录 |
+| POST | `/api/subscriptions/grant?customer_id=..&days=..` | 手动开通/续期 |
+| POST | `/api/subscriptions/{id}/cancel` | 取消订阅 |
+| POST | `/api/billing/checkout` | 创建支付（`customer_id` + `provider`） |
+| GET | `/api/billing/payments` · `/api/billing/revenue` | 支付记录 / 收入统计 |
+| POST | `/api/billing/webhook/{provider}` | 支付回调（验签后激活订阅） |
+
 ### 安全建议
 
 - 管理界面只监听内网，公网访问必须走 HTTPS 反向代理 + 令牌
@@ -264,3 +315,4 @@ python -m build --wheel            # 产物在 dist/，内置 web 资源
 - [x] 移动端配置二维码（SVG / PNG，官方 App 扫码导入）
 - [x] Peer 流量趋势图表（1h/6h/24h/all）
 - [x] 独立部署包（pip wheel + Docker/Compose）
+- [x] 用户订阅与支付（年付 ¥200/$29、Stripe/支付宝/微信 + Mock 沙箱、额度与到期联动）

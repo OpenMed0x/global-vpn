@@ -66,6 +66,58 @@ class Store:
                 )
                 """
             )
+            # --- billing: customers / subscriptions / payments ---
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS customers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL DEFAULT '',
+                    company TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS subscriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL,
+                    plan TEXT NOT NULL DEFAULT 'yearly',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    started_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    canceled_at TEXT,
+                    payment_id INTEGER,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    FOREIGN KEY(customer_id) REFERENCES customers(id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS payments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL DEFAULT 0,
+                    plan TEXT NOT NULL DEFAULT 'yearly',
+                    currency TEXT NOT NULL,
+                    amount_minor INTEGER NOT NULL,
+                    provider TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    external_id TEXT NOT NULL DEFAULT '',
+                    checkout_url TEXT NOT NULL DEFAULT '',
+                    qr_uri TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    paid_at TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_payments_external "
+                "ON payments(provider, external_id)"
+            )
             # --- migrations for databases created before these columns existed ---
             existing = {row["name"] for row in conn.execute("PRAGMA table_info(peers)")}
             for column, definition in (
@@ -73,6 +125,7 @@ class Store:
                 ("tx_limit_mbps", "REAL NOT NULL DEFAULT 0"),
                 ("quota_gb", "REAL NOT NULL DEFAULT 0"),
                 ("quota_used_bytes", "INTEGER NOT NULL DEFAULT 0"),
+                ("customer_id", "INTEGER"),
             ):
                 if column not in existing:
                     conn.execute(f"ALTER TABLE peers ADD COLUMN {column} {definition}")
@@ -127,6 +180,7 @@ class Store:
             tx_limit_mbps=row["tx_limit_mbps"] if "tx_limit_mbps" in keys else 0,
             quota_gb=row["quota_gb"] if "quota_gb" in keys else 0,
             quota_used_bytes=row["quota_used_bytes"] if "quota_used_bytes" in keys else 0,
+            customer_id=row["customer_id"] if "customer_id" in keys else None,
         )
 
     def list_peers(self) -> list[Peer]:
@@ -146,15 +200,15 @@ class Store:
                 INSERT INTO peers
                 (name, public_key, private_key, address, allowed_ips, endpoint,
                  preshared_key, persistent_keepalive, enabled, notes, tags,
-                 rx_limit_mbps, tx_limit_mbps, quota_gb, quota_used_bytes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 rx_limit_mbps, tx_limit_mbps, quota_gb, quota_used_bytes, customer_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     peer.name, peer.public_key, peer.private_key, peer.address,
                     peer.allowed_ips, peer.endpoint, peer.preshared_key,
                     peer.persistent_keepalive, int(peer.enabled), peer.notes,
                     json.dumps(peer.tags), peer.rx_limit_mbps, peer.tx_limit_mbps,
-                    peer.quota_gb, peer.quota_used_bytes,
+                    peer.quota_gb, peer.quota_used_bytes, peer.customer_id,
                 ),
             )
             peer_id = cursor.lastrowid
@@ -166,6 +220,7 @@ class Store:
             "name", "public_key", "private_key", "address", "allowed_ips",
             "endpoint", "preshared_key", "persistent_keepalive", "enabled", "notes",
             "tags", "rx_limit_mbps", "tx_limit_mbps", "quota_gb", "quota_used_bytes",
+            "customer_id",
         }
         fields = {k: v for k, v in changes.items() if k in allowed}
         if not fields:
@@ -269,3 +324,202 @@ class Store:
                 (limit,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # ---- customers ----------------------------------------------------
+    def add_customer(self, email: str, name: str = "", company: str = "",
+                     notes: str = "") -> dict:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "INSERT INTO customers(email, name, company, notes) VALUES (?, ?, ?, ?)",
+                (email.strip().lower(), name.strip(), company.strip(), notes.strip()),
+            )
+            cid = cursor.lastrowid
+        self.log("customer_added", email)
+        return self.get_customer(cid)  # type: ignore[return-value]
+
+    def get_customer(self, customer_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
+        return dict(row) if row else None
+
+    def find_customer_by_email(self, email: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM customers WHERE email = ?", (email.strip().lower(),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_customers(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT c.*,
+                          (SELECT s.status FROM subscriptions s
+                           WHERE s.customer_id = c.id
+                             AND s.status IN ('active','canceled','expired')
+                           ORDER BY s.id DESC LIMIT 1) AS subscription_status,
+                          (SELECT MAX(s.expires_at) FROM subscriptions s
+                           WHERE s.customer_id = c.id) AS expires_at,
+                          (SELECT COUNT(*) FROM peers p WHERE p.customer_id = c.id) AS peer_count
+                   FROM customers c ORDER BY c.id"""
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_customer(self, customer_id: int, **changes) -> dict | None:
+        allowed = {"email", "name", "company", "notes", "status"}
+        fields = {k: v for k, v in changes.items() if k in allowed}
+        if "email" in fields:
+            fields["email"] = str(fields["email"]).strip().lower()
+        if not fields:
+            return self.get_customer(customer_id)
+        assignments = ", ".join(f"{k} = ?" for k in fields)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE customers SET {assignments} WHERE id = ?",
+                (*fields.values(), customer_id),
+            )
+        return self.get_customer(customer_id)
+
+    def delete_customer(self, customer_id: int) -> None:
+        customer = self.get_customer(customer_id)
+        with self._connect() as conn:
+            conn.execute("UPDATE peers SET customer_id = NULL WHERE customer_id = ?", (customer_id,))
+            conn.execute("DELETE FROM subscriptions WHERE customer_id = ?", (customer_id,))
+            conn.execute("DELETE FROM customers WHERE id = ?", (customer_id,))
+        if customer:
+            self.log("customer_removed", customer["email"])
+
+    # ---- subscriptions ------------------------------------------------
+    def add_subscription(self, customer_id: int, plan: str, started_at: str,
+                         expires_at: str, payment_id: int | None = None) -> dict:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "INSERT INTO subscriptions(customer_id, plan, status, started_at, "
+                "expires_at, payment_id) VALUES (?, ?, 'active', ?, ?, ?)",
+                (customer_id, plan, started_at, expires_at, payment_id),
+            )
+            sid = cursor.lastrowid
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (sid,)).fetchone()
+        result = dict(row)
+        self.log("subscription_created", f"customer={customer_id} plan={plan} until={expires_at}")
+        return result
+
+    def get_subscription(self, subscription_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM subscriptions WHERE id = ?", (subscription_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def active_subscription(self, customer_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM subscriptions WHERE customer_id = ? AND status = 'active' "
+                "ORDER BY id DESC LIMIT 1", (customer_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_subscriptions(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT s.*, c.email, c.name FROM subscriptions s "
+                "JOIN customers c ON c.id = s.customer_id ORDER BY s.id DESC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def cancel_subscription(self, subscription_id: int) -> dict | None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE subscriptions SET status='canceled', canceled_at=datetime('now') "
+                "WHERE id = ? AND status='active'", (subscription_id,)
+            )
+            row = conn.execute("SELECT * FROM subscriptions WHERE id = ?", (subscription_id,)).fetchone()
+        if row:
+            self.log("subscription_canceled", f"subscription={subscription_id}")
+        return dict(row) if row else None
+
+    def expire_subscriptions(self, now: str) -> int:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE subscriptions SET status='expired' "
+                "WHERE status='active' AND expires_at < ?", (now,)
+            )
+        return cursor.rowcount
+
+    # ---- payments ------------------------------------------------------
+    def add_payment(self, customer_id: int, plan: str, currency: str,
+                    amount_minor: int, provider: str, *, external_id: str = "",
+                    checkout_url: str = "", qr_uri: str = "",
+                    status: str = "pending") -> dict:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "INSERT INTO payments(customer_id, plan, currency, amount_minor, provider, "
+                "status, external_id, checkout_url, qr_uri) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (customer_id, plan, currency, amount_minor, provider, status,
+                 external_id, checkout_url, qr_uri),
+            )
+            pid = cursor.lastrowid
+            row = conn.execute("SELECT * FROM payments WHERE id = ?", (pid,)).fetchone()
+        return dict(row)
+
+    def get_payment(self, payment_id: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+        return dict(row) if row else None
+
+    def update_payment_fields(self, payment_id: int, **changes) -> dict | None:
+        allowed = {"external_id", "checkout_url", "qr_uri", "status", "amount_minor"}
+        fields = {k: v for k, v in changes.items() if k in allowed}
+        if not fields:
+            return self.get_payment(payment_id)
+        assignments = ", ".join(f"{k} = ?" for k in fields)
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE payments SET {assignments} WHERE id = ?",
+                (*fields.values(), payment_id),
+            )
+            row = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+        return dict(row) if row else None
+
+    def find_payment_by_external(self, provider: str, external_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM payments WHERE provider = ? AND external_id = ?",
+                (provider, external_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def mark_payment_paid(self, payment_id: int, external_id: str = "") -> dict | None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE payments SET status='paid', paid_at=datetime('now'), "
+                "external_id = CASE WHEN ? != '' THEN ? ELSE external_id END WHERE id = ?",
+                (external_id, external_id, payment_id),
+            )
+            row = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+        if row and row["status"] == "paid":
+            self.log("payment_paid", f"payment={payment_id} amount={row['amount_minor']} {row['currency']}")
+        return dict(row) if row else None
+
+    def mark_payment_failed(self, payment_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE payments SET status='failed' WHERE id = ?", (payment_id,))
+
+    def list_payments(self, limit: int = 100) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT p.*, c.email FROM payments p "
+                "LEFT JOIN customers c ON c.id = p.customer_id ORDER BY p.id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def revenue_summary(self) -> dict:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT currency, COALESCE(SUM(amount_minor),0) AS total, COUNT(*) AS cnt "
+                "FROM payments WHERE status='paid' GROUP BY currency"
+            ).fetchall()
+        by_currency = {row["currency"]: {"minor": row["total"], "count": row["cnt"]}
+                       for row in rows}
+        return {"by_currency": by_currency}

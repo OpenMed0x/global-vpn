@@ -152,6 +152,27 @@ textarea:focus { outline: none; border-color: var(--accent); }
 .chart-legend { display: flex; gap: 18px; justify-content: center; margin-top: 10px; font-size: 12px; }
 .center { text-align: center; }
 
+/* ---------- billing ---------- */
+.plan-banner {
+  background: linear-gradient(120deg, #1a2c4a, #1e2740);
+  border: 1px solid var(--line); border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 18px; color: var(--text);
+}
+.sub-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+.sub-grid h3 { font-size: 13px; color: var(--muted); margin: 0 0 12px; }
+select {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  color: var(--text); padding: 9px 11px; font-size: 13px; width: 100%; font-family: inherit;
+}
+select:focus { outline: none; border-color: var(--accent); }
+.customer-list { display: grid; gap: 6px; max-height: 220px; overflow-y: auto; }
+.customer-list .audit-item { align-items: center; }
+.checkout-box {
+  margin-top: 14px; padding: 14px; background: var(--bg);
+  border: 1px solid var(--accent); border-radius: 10px;
+}
+.checkout-box h4 { margin: 0 0 12px; font-size: 14px; }
+
 @media (max-width: 800px) {
-  .grid, .add-peer { grid-template-columns: 1fr; }
+  .grid, .add-peer, .sub-grid { grid-template-columns: 1fr; }
 }
