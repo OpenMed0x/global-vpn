@@ -40,6 +40,13 @@ from .auth import (
 )
 from .config import Peer, ServerSettings
 from .keys import generate_keypair, generate_preshared_key
+from .mailer import (
+    Mailer,
+    days_until,
+    reminder_days,
+    render_reminder,
+    SMTPConfig,
+)
 from .qr import qr_data_uri, qr_svg
 from .store import Store
 from .wireguard import read_status
@@ -51,25 +58,59 @@ ADMIN_TOKEN = os.environ.get("WG_ADMIN_TOKEN", "")
 POLL_SECONDS = max(10, int(os.environ.get("WG_QUOTA_POLL_SECONDS", "60")))
 
 store = Store(DB_PATH)
+mailer = Mailer(SMTPConfig.from_env())
 
 # In-memory store for in-flight OIDC logins (state -> code_verifier, expiry).
 _oauth_states: dict[str, tuple[str, float]] = {}
 
 
 def _enforce_subscriptions() -> None:
-    """Expire subscriptions past their date and disable their peers."""
+    """Expire subscriptions past their date and disable their peers.
+
+    Admin customers are exempt: they never lose access on subscription expiry.
+    """
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     expired = store.expire_subscriptions(now)
     if not expired:
         return
-    # Disable peers owned by customers whose subscriptions just expired.
+    # Disable peers owned by non-admin customers whose subscriptions just expired.
     for customer in store.list_customers():
-        if customer.get("subscription_status") == "active":
+        if customer.get("is_admin") or customer.get("subscription_status") == "active":
             continue
         for peer in store.list_peers():
             if peer.customer_id == customer["id"] and peer.enabled:
                 store.update_peer(peer.peer_id, enabled=False)
     store.log("subscriptions_expired", f"{expired} subscription(s) expired")
+
+
+def _send_expiry_reminders() -> int:
+    """Send expiry reminders at configured day thresholds, deduped per subscription."""
+    thresholds = reminder_days()
+    if not thresholds:
+        return 0
+    sent = 0
+    for sub in store.list_subscriptions():
+        if sub.get("status") != "active":
+            continue
+        customer = store.get_customer(sub["customer_id"])
+        if not customer or customer.get("is_admin") or customer.get("status") != "active":
+            continue
+        if not customer.get("email"):
+            continue
+        left = days_until(sub["expires_at"])
+        if left not in thresholds:
+            continue
+        if store.reminder_sent(sub["id"], left):
+            continue
+        subject, text, html = render_reminder(
+            customer.get("name") or customer["email"], sub["expires_at"], left,
+            get_plan().name,
+        )
+        result = mailer.send(customer["email"], subject, text, html)
+        store.record_reminder(sub["id"], left, customer["email"], subject, result.backend)
+        if result.ok:
+            sent += 1
+    return sent
 
 
 def _enforce_quotas() -> None:
@@ -99,6 +140,10 @@ async def _quota_poller() -> None:
             pass
         try:
             await asyncio.to_thread(_enforce_subscriptions)
+        except Exception:  # noqa: BLE001 - keep the poller alive
+            pass
+        try:
+            await asyncio.to_thread(_send_expiry_reminders)
         except Exception:  # noqa: BLE001 - keep the poller alive
             pass
 
@@ -353,7 +398,7 @@ def list_peers():
 
 def _check_peer_entitlement(customer_id: int | None) -> None:
     """If a peer is assigned to a customer, require an active subscription
-    and enforce the plan's peer limit. Unassigned peers are unaffected."""
+    and enforce the plan's peer limit. Unassigned and admin peers are exempt."""
     if customer_id is None:
         return
     customer = store.get_customer(customer_id)
@@ -361,6 +406,8 @@ def _check_peer_entitlement(customer_id: int | None) -> None:
         raise HTTPException(status_code=404, detail="customer not found")
     if customer.get("status") != "active":
         raise HTTPException(status_code=403, detail="customer is suspended")
+    if customer.get("is_admin"):
+        return  # admins use the VPN free of charge, no subscription needed
     sub = store.active_subscription(customer_id)
     if not sub or sub.get("expires_at", "") < datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"):
         raise HTTPException(status_code=402, detail="no active subscription")
@@ -647,6 +694,7 @@ class CustomerCreate(BaseModel):
     name: str = ""
     company: str = ""
     notes: str = ""
+    is_admin: bool = False
 
 
 class CustomerUpdate(BaseModel):
@@ -655,6 +703,7 @@ class CustomerUpdate(BaseModel):
     company: str | None = None
     notes: str | None = None
     status: str | None = None
+    is_admin: bool | None = None
 
 
 @app.get("/api/customers", dependencies=[Depends(_require_auth)])
@@ -668,7 +717,8 @@ def create_customer(payload: CustomerCreate):
         raise HTTPException(status_code=400, detail="valid email is required")
     if store.find_customer_by_email(payload.email):
         raise HTTPException(status_code=400, detail="email already exists")
-    return store.add_customer(payload.email, payload.name, payload.company, payload.notes)
+    return store.add_customer(payload.email, payload.name, payload.company,
+                              payload.notes, is_admin=payload.is_admin)
 
 
 @app.get("/api/customers/{customer_id:int}", dependencies=[Depends(_require_auth)])
@@ -699,6 +749,51 @@ def delete_customer(customer_id: int):
         raise HTTPException(status_code=404, detail="customer not found")
     store.delete_customer(customer_id)
     return {"ok": True}
+
+
+@app.post("/api/customers/{customer_id:int}/admin", dependencies=[Depends(_require_auth)])
+def set_customer_admin(customer_id: int, is_admin: bool = True):
+    """Grant or revoke admin status. Admins use the VPN free, no subscription."""
+    customer = store.get_customer(customer_id)
+    if not customer:
+        raise HTTPException(status_code=404, detail="customer not found")
+    store.update_customer(customer_id, is_admin=is_admin)
+    store.log("customer_admin_changed", f"customer={customer_id} is_admin={is_admin}")
+    return store.get_customer(customer_id)
+
+
+# ---------- billing: subscription expiry reminders --------------------
+@app.get("/api/billing/reminder-config", dependencies=[Depends(_require_auth)])
+def reminder_config():
+    cfg = mailer.config
+    return {
+        "backend": "smtp" if cfg.configured else "log",
+        "smtp_configured": cfg.configured,
+        "sender": cfg.sender,
+        "days": reminder_days(),
+    }
+
+
+@app.get("/api/billing/reminders", dependencies=[Depends(_require_auth)])
+def list_reminders(limit: int = 100):
+    return store.list_reminders(limit)
+
+
+@app.post("/api/billing/reminders/scan", dependencies=[Depends(_require_auth)])
+def scan_reminders():
+    """Manually trigger a reminder scan (idempotent; deduped per subscription)."""
+    sent = _send_expiry_reminders()
+    return {"sent": sent}
+
+
+@app.post("/api/billing/reminders/test", dependencies=[Depends(_require_auth)])
+def test_reminder(email: str):
+    """Send a sample reminder to verify mail configuration."""
+    if "@" not in email:
+        raise HTTPException(status_code=400, detail="valid email is required")
+    subject, text, html = render_reminder("测试用户", "2026-12-31 00:00:00", 7, get_plan().name)
+    result = mailer.send(email, subject, text, html)
+    return {"ok": result.ok, "backend": result.backend, "error": result.error}
 
 
 # ---------- billing: subscriptions ------------------------------------

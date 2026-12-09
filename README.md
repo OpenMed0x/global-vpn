@@ -26,6 +26,9 @@
 - **流量趋势图表**：按 1h / 6h / 24h / 全部查看每个 Peer 的上下行流量曲线（纯 SVG 绘制，无外部依赖）
 - **独立部署包**：提供 `pip` wheel（含 `wg-manager` 命令）与 Docker / Compose 一键部署
 - **用户订阅与支付**：年付订阅（¥200 / $29 可配置）、客户档案、按订阅限制 Peer 额度与到期自动停用；双通道收款——Stripe（美元）、支付宝 + 微信支付（人民币），另带 Mock 沙箱全流程可跑
+- **到期邮件提醒**：按到期前 7 / 3 / 1 天自动发提醒邮件（可配置），SMTP 或日志后端，去重发送
+- **管理员免费使用**：客户可标记为管理员，无需订阅即可创建无限 Peer、不受到期停用影响
+- **日系清新 Web UI**：柔和粉蓝配色、圆角卡片、留白排版与微动效，功能入口完整保留
 - REST API + Web 管理界面 + 审计日志
 - SQLite 持久化，单文件部署
 
@@ -41,6 +44,7 @@ wg_manager/
 ├── qr.py           # 移动端配置二维码（segno，SVG/PNG）
 ├── billing.py      # 订阅套餐与定价（¥200 / $29，按分存储）
 ├── payments.py     # 支付网关：Stripe / 支付宝 / 微信支付 / Mock + 签名验签
+├── mailer.py       # 到期邮件提醒（SMTP / 日志后端、模板、去重）
 ├── app.py          # FastAPI REST API
 ├── __main__.py     # CLI 启动入口（wg-manager）
 └── web/            # 管理界面（HTML/CSS/JS）
@@ -262,6 +266,38 @@ export WG_PLAN_PEER_LIMIT=10
 | GET | `/api/billing/payments` · `/api/billing/revenue` | 支付记录 / 收入统计 |
 | POST | `/api/billing/webhook/{provider}` | 支付回调（验签后激活订阅） |
 
+### 到期邮件提醒
+
+订阅会在到期前 **7 / 3 / 1 天**自动向客户邮箱发送提醒（后台定时扫描，每个节点每个订阅只发一次，审计可查）。默认使用日志后端——未配置 SMTP 时邮件内容写入服务端日志与审计，方便本地验证；配置 SMTP 后即真实投递。
+
+```bash
+export WG_EXPIRY_REMIND_DAYS="7,3,1"      # 提醒节点，逗号分隔，0-365
+export WG_SMTP_HOST=smtp.example.com
+export WG_SMTP_PORT=587                   # 465 时同时设 WG_SMTP_SSL=1
+export WG_SMTP_USER=account@example.com
+export WG_SMTP_PASSWORD=your-password
+export WG_SMTP_FROM=noreply@example.com
+export WG_SMTP_TLS=1                      # STARTTLS，默认开启
+```
+
+管理界面「订阅与账单 → 到期邮件提醒」可查看后端状态、提醒节点、发送记录，并可「立即扫描」或「发送测试邮件」。相关 API：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/billing/reminder-config` | 后端类型、发件人、提醒节点 |
+| GET | `/api/billing/reminders` | 提醒发送记录 |
+| POST | `/api/billing/reminders/scan` | 手动触发一次扫描（幂等） |
+| POST | `/api/billing/reminders/test?email=..` | 发送测试邮件 |
+
+### 管理员免费使用
+
+在客户列表勾选「管理员」或点击「设为管理员」即可将该客户标记为管理员（也可创建客户时勾选）。管理员：
+- 无需订阅即可创建 Peer，且不受每个订阅的 Peer 额度上限限制
+- 订阅到期时其名下 Peer 不会被自动停用，也不会收到续费提醒
+- 客户列表以「管理员 · 免费」徽章标注，可随时取消
+
+相关 API：`POST /api/customers/{id}/admin?is_admin=true|false`；`is_admin` 字段也支持在客户创建/更新时直接设置。
+
 ### 安全建议
 
 - 管理界面只监听内网，公网访问必须走 HTTPS 反向代理 + 令牌
@@ -316,3 +352,5 @@ python -m build --wheel            # 产物在 dist/，内置 web 资源
 - [x] Peer 流量趋势图表（1h/6h/24h/all）
 - [x] 独立部署包（pip wheel + Docker/Compose）
 - [x] 用户订阅与支付（年付 ¥200/$29、Stripe/支付宝/微信 + Mock 沙箱、额度与到期联动）
+- [x] 到期邮件提醒（7/3/1 天、SMTP/日志后端、去重）与管理员免费使用
+- [x] 日系清新风格 Web UI

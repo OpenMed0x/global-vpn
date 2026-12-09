@@ -359,13 +359,16 @@ async function loadBilling() {
     updatePayCurrency();
 
     // customer list
-    document.getElementById('customer-list').innerHTML = customers.length ? customers.map(c =>
-      `<div class="audit-item"><span class="action">${esc(c.email)}</span>` +
-      `<span>${c.name ? esc(c.name) + ' · ' : ''}${c.company ? esc(c.company) + ' · ' : ''}` +
-      `${statusBadge(c.subscription_status)} · ${c.peer_count} Peer</span>` +
-      `<span class="muted">${c.expires_at ? '至 ' + esc(c.expires_at.slice(0,10)) : ''}</span>` +
-      `<button class="small ghost danger" onclick="delCustomer(${c.id})">删除</button></div>`
-    ).join('') : '<div class="muted">还没有客户</div>';
+    document.getElementById('customer-list').innerHTML = customers.length ? customers.map(c => {
+      const adminTag = c.is_admin ? ' <span class="badge sakura">管理员 · 免费</span>' : '';
+      const status = c.is_admin ? '' : statusBadge(c.subscription_status);
+      return `<div class="audit-item"><span class="action">${esc(c.email)}${adminTag}</span>` +
+        `<span>${c.name ? esc(c.name) + ' · ' : ''}${c.company ? esc(c.company) + ' · ' : ''}` +
+        `${status} · ${c.peer_count} Peer</span>` +
+        `<span class="muted">${c.expires_at ? '至 ' + esc(c.expires_at.slice(0,10)) : ''}</span>` +
+        `<button class="small ghost" onclick="toggleAdmin(${c.id},${c.is_admin ? 0 : 1})">${c.is_admin ? '取消管理员' : '设为管理员'}</button>` +
+        `<button class="small ghost danger" onclick="delCustomer(${c.id})">删除</button></div>`;
+    }).join('') : '<div class="muted">还没有客户</div>';
 
     // subscriptions
     document.getElementById('subscription-list').innerHTML = subs.length ? subs.map(s =>
@@ -405,13 +408,25 @@ function updatePayCurrency() {
 async function addCustomer() {
   const email = document.getElementById('c-email').value.trim();
   const name = document.getElementById('c-name').value.trim();
+  const isAdmin = document.getElementById('c-admin').checked;
   if (!email) return toast('请输入邮箱', true);
   try {
     await api('/api/customers', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({email, name})});
+      body: JSON.stringify({email, name, is_admin: isAdmin})});
     document.getElementById('c-email').value = '';
     document.getElementById('c-name').value = '';
+    document.getElementById('c-admin').checked = false;
     toast('客户已添加'); loadBilling(); loadPeers();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function toggleAdmin(id, isAdmin) {
+  const label = isAdmin ? '设为管理员' : '取消管理员身份';
+  if (!confirm(`确定要${label}吗？`)) return;
+  try {
+    await api(`/api/customers/${id}/admin?is_admin=${isAdmin}`, {method:'POST'});
+    toast(isAdmin ? '已设为管理员（免费使用）' : '已取消管理员');
+    loadBilling();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -458,6 +473,42 @@ async function startCheckout() {
   } catch (e) { toast(e.message, true); }
 }
 
+// ---------- billing: expiry reminders ----------
+async function loadReminders() {
+  try {
+    const [cfg, rows] = await Promise.all([
+      api('/api/billing/reminder-config'), api('/api/billing/reminders')
+    ]);
+    const backendLabel = cfg.backend === 'smtp' ? 'SMTP 已配置' : '日志后端（未配置 SMTP）';
+    document.getElementById('reminder-meta').innerHTML =
+      `<span class="badge ${cfg.backend === 'smtp' ? 'ok' : 'warn'}">${backendLabel}</span>` +
+      `<span>提醒节点：到期前 ${cfg.days.join(' / ')} 天</span>` +
+      (cfg.sender ? `<span>发件人：${esc(cfg.sender)}</span>` : '');
+    document.getElementById('reminder-list').innerHTML = rows.length ? rows.map(r =>
+      `<div class="audit-item"><time>${esc(r.sent_at)}</time>` +
+      `<span class="action">到期前 ${r.days_before} 天</span>` +
+      `<span>${esc(r.email || r.recipient)} · ${esc(r.backend)}</span></div>`
+    ).join('') : '<div class="muted">暂无提醒记录（订阅进入提醒窗口后自动发送）</div>';
+  } catch (e) { toast(e.message, true); }
+}
+
+async function scanReminders() {
+  try {
+    const r = await api('/api/billing/reminders/scan', {method:'POST'});
+    toast(r.sent ? `已发送 ${r.sent} 封提醒邮件` : '当前没有需要发送的提醒');
+    loadReminders();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function testReminder() {
+  const email = prompt('输入接收测试邮件的邮箱：');
+  if (!email) return;
+  try {
+    const r = await api(`/api/billing/reminders/test?email=${encodeURIComponent(email)}`, {method:'POST'});
+    toast(r.ok ? `测试邮件已发送（后端：${r.backend}）` : ('发送失败：' + r.error), !r.ok);
+  } catch (e) { toast(e.message, true); }
+}
+
 async function boot() {
   try {
     await api('/api/health');
@@ -469,7 +520,7 @@ async function boot() {
     document.getElementById('auth-status').textContent = auth.oidc_enabled ? 'SSO 已启用' : (auth.token_auth ? '令牌认证' : '无认证');
     document.getElementById('auth-status').className = 'badge ' + (auth.oidc_enabled ? 'ok' : 'warn');
     if (!token && !me.subject && auth.token_auth) document.getElementById('token-card').style.display = 'block';
-    await Promise.all([loadSettings(), loadPeers(), loadAudit(), loadBilling()]);
+    await Promise.all([loadSettings(), loadPeers(), loadAudit(), loadBilling(), loadReminders()]);
   } catch (e) {
     if (e.message !== '需要管理员令牌或登录') toast(e.message, true);
   }

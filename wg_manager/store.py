@@ -76,7 +76,22 @@ class Store:
                     company TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'active',
+                    is_admin INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subscription_id INTEGER NOT NULL,
+                    days_before INTEGER NOT NULL,
+                    recipient TEXT NOT NULL,
+                    subject TEXT NOT NULL DEFAULT '',
+                    backend TEXT NOT NULL DEFAULT 'log',
+                    sent_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    UNIQUE(subscription_id, days_before)
                 )
                 """
             )
@@ -129,6 +144,10 @@ class Store:
             ):
                 if column not in existing:
                     conn.execute(f"ALTER TABLE peers ADD COLUMN {column} {definition}")
+            # customers.is_admin for databases created before admin support
+            cust_cols = {row["name"] for row in conn.execute("PRAGMA table_info(customers)")}
+            if "is_admin" not in cust_cols:
+                conn.execute("ALTER TABLE customers ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
 
     # ---- settings -----------------------------------------------------
     def get_settings(self) -> ServerSettings:
@@ -327,11 +346,13 @@ class Store:
 
     # ---- customers ----------------------------------------------------
     def add_customer(self, email: str, name: str = "", company: str = "",
-                     notes: str = "") -> dict:
+                     notes: str = "", is_admin: bool = False) -> dict:
         with self._connect() as conn:
             cursor = conn.execute(
-                "INSERT INTO customers(email, name, company, notes) VALUES (?, ?, ?, ?)",
-                (email.strip().lower(), name.strip(), company.strip(), notes.strip()),
+                "INSERT INTO customers(email, name, company, notes, is_admin) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (email.strip().lower(), name.strip(), company.strip(), notes.strip(),
+                 int(bool(is_admin))),
             )
             cid = cursor.lastrowid
         self.log("customer_added", email)
@@ -365,10 +386,12 @@ class Store:
         return [dict(row) for row in rows]
 
     def update_customer(self, customer_id: int, **changes) -> dict | None:
-        allowed = {"email", "name", "company", "notes", "status"}
+        allowed = {"email", "name", "company", "notes", "status", "is_admin"}
         fields = {k: v for k, v in changes.items() if k in allowed}
         if "email" in fields:
             fields["email"] = str(fields["email"]).strip().lower()
+        if "is_admin" in fields:
+            fields["is_admin"] = int(bool(fields["is_admin"]))
         if not fields:
             return self.get_customer(customer_id)
         assignments = ", ".join(f"{k} = ?" for k in fields)
@@ -523,3 +546,38 @@ class Store:
         by_currency = {row["currency"]: {"minor": row["total"], "count": row["cnt"]}
                        for row in rows}
         return {"by_currency": by_currency}
+
+    # ---- reminders ----------------------------------------------------
+    def reminder_sent(self, subscription_id: int, days_before: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM reminders WHERE subscription_id = ? AND days_before = ?",
+                (subscription_id, days_before),
+            ).fetchone()
+        return row is not None
+
+    def record_reminder(self, subscription_id: int, days_before: int,
+                        recipient: str, subject: str = "", backend: str = "log") -> bool:
+        """Insert a reminder record. Returns True if newly recorded (dedup)."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO reminders(subscription_id, days_before, "
+                "recipient, subject, backend) VALUES (?, ?, ?, ?, ?)",
+                (subscription_id, days_before, recipient, subject, backend),
+            )
+            inserted = cursor.rowcount > 0
+        if inserted:
+            self.log("reminder_sent",
+                     f"subscription={subscription_id} days_before={days_before} to={recipient}")
+        return inserted
+
+    def list_reminders(self, limit: int = 100) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT r.*, c.email FROM reminders r "
+                "LEFT JOIN subscriptions s ON s.id = r.subscription_id "
+                "LEFT JOIN customers c ON c.id = s.customer_id "
+                "ORDER BY r.id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]

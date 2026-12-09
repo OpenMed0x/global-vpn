@@ -9,8 +9,8 @@
 <body>
 <header>
   <div class="brand">
-    <span class="logo">◈</span>
-    <div><h1>global-vpn</h1><p>WireGuard 网络管理平台</p></div>
+    <span class="logo">✿</span>
+    <div><h1>global-vpn</h1><p>WireGuard 网络管理平台 ·  beautifully connected</p></div>
   </div>
   <div class="header-meta">
     <span id="identity" class="badge"></span>
@@ -114,6 +114,9 @@
           <input id="c-name" type="text" placeholder="名称">
           <button onclick="addCustomer()">添加</button>
         </div>
+        <label class="check" style="margin-top:8px">
+          <input type="checkbox" id="c-admin"> 管理员（免费使用，无需订阅）
+        </label>
         <div id="customer-list" class="customer-list" style="margin-top:12px"></div>
       </div>
       <div>
@@ -145,6 +148,19 @@
       <span id="revenue-summary" class="muted"></span>
     </div>
     <div id="payment-list" class="audit"></div>
+
+    <div class="reminder-card">
+      <div class="section-head" style="margin-bottom:8px">
+        <h4>到期邮件提醒</h4>
+        <button class="ghost small" onclick="loadReminders()">刷新记录</button>
+      </div>
+      <div class="reminder-meta" id="reminder-meta"></div>
+      <div class="actions" style="margin-top:4px">
+        <button class="ghost small" onclick="scanReminders()">立即扫描</button>
+        <button class="ghost small" onclick="testReminder()">发送测试邮件</button>
+      </div>
+      <div id="reminder-list" class="audit" style="margin-top:12px"></div>
+    </div>
   </section>
 </main>
 
