@@ -1,101 +1,155 @@
 # global-vpn
 
-一个用 Python 实现的轻量加密隧道：客户端在本机提供 SOCKS5 代理，流量经 ChaCha20-Poly1305 加密后发往服务端，由服务端从其所在网络出口访问目标。
+一个完整的 VPN 方案仓库，包含两部分：
 
-> 当前版本（0.1.0）是**应用层 SOCKS5 隧道**，不是内核 TUN 三层 VPN。它不修改系统路由表，适合学习、远程代理和受控环境使用。
+1. **`wg_manager/`（推荐，生产可用）** — 基于 **WireGuard** 的网络管理平台：密钥管理、Peer 生命周期、配置生成、状态监控和 Web 管理界面。适用于远程办公、多分支组网、企业跨境专线等合法场景。
+2. **`global_vpn/`（实验性质）** — Python 实现的 SOCKS5 加密隧道 MVP，用于学习协议原理；不适合作为长期生产方案。
 
-## 特性
+> **选型说明**：WireGuard 协议基于 `Noise_IKpsk2` 构建，原生前向保密；UDP 传输、内核级 TUN、成熟跨平台客户端，性能与稳定性远超用户态自研方案。因此长期稳定、隐私保护级别的场景一律采用 WireGuard。
 
-- 客户端 + 服务端一体，纯 Python 3.11+，仅依赖 `cryptography`
-- 预共享密钥认证，所有隧道流量均加密并带完整性校验
-- 每个 SOCKS5 连接使用独立加密隧道，天然隔离
-- 支持 SOCKS5 CONNECT：IPv4、IPv6、域名
-- `asyncio` 并发，无线程
+---
 
-## 目录结构
+## 方案一：WireGuard 管理平台（推荐）
+
+### 特性
+
+- 基于 Curve25519 的密钥对生成与轮换，自动生成 PresharedKey（抗量子加固）
+- Peer 全生命周期：创建 / 禁用 / 启用 / 密钥轮换 / 删除
+- 虚拟 IP 自动分配（从服务端网段取下一个空闲地址）
+- 一键生成 wg-quick 兼容的服务端 `wg0.conf` 与每个客户端的 `.conf`
+- 支持站点到站点：可为 Peer 配置身后网段（`AllowedIPs`），实现多分支互通
+- `wg show` 状态解析：握手时间、上下行流量（只读，无需 root）
+- REST API + Web 管理界面 + 审计日志
+- SQLite 持久化，单文件部署
+
+### 目录结构
 
 ```
-global_vpn/
-├── common/          # 配置、加密、消息协议、SOCKS5 编解码
-├── client.py        # 本地 SOCKS5 监听 + 隧道客户端
-├── server.py        # 隧道服务端 + 出口连接管理
-└── __main__.py      # CLI 入口
-examples/            # 服务端/客户端配置样例
-tests/               # 协议与端到端测试
+wg_manager/
+├── keys.py         # Curve25519 密钥生成/校验
+├── config.py       # 服务端/客户端配置渲染、IP 分配
+├── store.py        # SQLite 持久化（settings / peers / audit）
+├── wireguard.py    # wg show dump 状态解析
+├── app.py          # FastAPI REST API
+├── __main__.py     # CLI 启动入口
+└── web/            # 管理界面（HTML/CSS/JS）
 ```
 
-## 快速开始
+### 安装与启动
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# 1) 修改 examples/server.json 和 examples/client.json 中的 password（两端必须一致）
-# 2) 在服务器上启动服务端
+# 建议设置管理令牌，避免管理接口裸奔
+export WG_ADMIN_TOKEN='一个长随机字符串'
+export WG_MANAGER_DB="$HOME/.wg_manager/manager.db"
+
+# 启动管理界面（默认只监听本机 9000 端口）
+python -m wg_manager --host 127.0.0.1 --port 9000
+```
+
+浏览器打开 `http://127.0.0.1:9000`，输入令牌即可管理。若需从其他机器访问管理界面，请把 `--host` 设为内网地址，并务必配置令牌 + 反向代理 HTTPS。
+
+### 典型部署流程（远程办公 / 多分支）
+
+**1. 服务端（有公网 IP 的 Linux 主机）**
+
+```bash
+# 安装 WireGuard
+sudo apt install wireguard        # Debian/Ubuntu
+# 或 sudo yum install wireguard-tools
+
+# 开启内核转发
+sudo sysctl -w net.ipv4.ip_forward=1
+echo 'net.ipv4.ip_forward=1' | sudo tee -a /etc/sysctl.conf
+
+# 在管理界面设置 public_host 为 公网IP:端口（如 1.2.3.4:51820）
+# 按需填写 PostUp/PostDown 做 NAT（示例，网卡名按实际修改）：
+#   PostUp   = iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+#   PostDown = iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE
+```
+
+**2. 生成配置**
+
+在 Web 界面填写服务端设置 → 添加 Peer → 点击「配置」下载客户端 `.conf`；点击「下载 wg0.conf」得到服务端配置。
+
+**3. 应用服务端配置**
+
+```bash
+sudo cp wg0.conf /etc/wireguard/wg0.conf
+sudo chmod 600 /etc/wireguard/wg0.conf
+sudo wg-quick up wg0
+sudo systemctl enable wg-quick@wg0   # 开机自启
+```
+
+**4. 客户端**
+
+把下载的 `.conf` 导入各平台 WireGuard 客户端（Windows/macOS/iOS/Android 官方客户端均支持），启用即可。
+
+**5. 多分支互通**
+
+为每个分支网关创建 Peer，在「额外网段」填写其后方网段（如分支 A：`192.168.10.0/24`）。服务端 `AllowedIPs` 会自动包含该网段，分支间即可通过中心网关互通。各分支网关同样需要开启 `ip_forward` 并配置相应 NAT/路由。
+
+### REST API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 健康检查（无需令牌） |
+| GET/PUT | `/api/settings` | 读取/更新服务端设置 |
+| POST | `/api/settings/regenerate-key` | 重新生成服务端密钥 |
+| GET/POST | `/api/peers` | 列出/创建 Peer |
+| GET/PUT/DELETE | `/api/peers/{id}` | 详情/更新/删除 |
+| POST | `/api/peers/{id}/rotate` | 轮换 Peer 密钥 |
+| GET | `/api/peers/{id}/config` | 下载客户端配置 |
+| GET | `/api/server/config` | 下载服务端 wg0.conf |
+| GET | `/api/audit` | 审计日志 |
+
+除 `/api/health` 外，若设置了 `WG_ADMIN_TOKEN`，所有接口都要求 `Authorization: Bearer <token>`。
+
+### 安全建议
+
+- 管理界面只监听内网，公网访问必须走 HTTPS 反向代理 + 令牌
+- PresharedKey 默认开启，与 WireGuard 的 Noise 密钥交换叠加，提供额外的量子安全边际
+- 密钥轮换后务必重新下载并分发客户端配置
+- MITM / 密钥泄露等威胁模型下，WireGuard 已提供前向保密；仍需保护服务端私钥文件权限（600）
+
+---
+
+## 方案二：SOCKS5 加密隧道（实验性质）
+
+> 仅用于学习协议原理，不适合长期生产使用。
+
+Python + asyncio 实现：客户端本地 SOCKS5 代理 → ChaCha20-Poly1305 加密 TCP 隧道 → 服务端出口访问。
+
+```bash
+# 修改 examples/server.json 和 examples/client.json 中的 password（两端一致）
 python -m global_vpn server -c examples/server.json
-
-# 3) 在本机启动客户端
 python -m global_vpn client -c examples/client.json
-
-# 4) 通过本地 SOCKS5 代理访问
 curl --socks5 127.0.0.1:1080 https://example.com
 ```
 
-## 配置说明
+协议格式：外层 `[4字节长度][12字节nonce][密文+tag]`，明文 `[1字节类型][4字节长度][payload]`。
+类型：`AUTH(1) CONNECT(2) DATA(3) CLOSE(4) PING(5) PONG(6)`。
 
-服务端 `examples/server.json`：
-
-| 字段 | 说明 | 默认值 |
-| --- | --- | --- |
-| `listen_host` | 监听地址 | `0.0.0.0` |
-| `listen_port` | 监听端口 | `8888` |
-| `password` | 预共享密钥，两端必须一致 | - |
-
-客户端 `examples/client.json`：
-
-| 字段 | 说明 | 默认值 |
-| --- | --- | --- |
-| `server_host` | 服务端地址 | `127.0.0.1` |
-| `server_port` | 服务端端口 | `8888` |
-| `password` | 预共享密钥 | - |
-| `socks_host` | 本地 SOCKS5 监听地址 | `127.0.0.1` |
-| `socks_port` | 本地 SOCKS5 监听端口 | `1080` |
-
-## 协议
-
-TCP 传输，每条消息格式：
-
-```
-[4 字节长度][12 字节随机 nonce][ChaCha20-Poly1305 密文 + 16 字节 tag]
-```
-
-解密后的明文：
-
-```
-[1 字节类型][4 字节 payload 长度][payload]
-```
-
-消息类型：`AUTH(1)`、`CONNECT(2)`、`DATA(3)`、`CLOSE(4)`、`PING(5)`、`PONG(6)`。
-建立隧道后第一条消息必须是 `AUTH`；密钥错误会导致解密失败，连接被关闭。
+限制：仅 SOCKS5 CONNECT、不支持 UDP / TUN / 全局流量、无前向保密、每条连接新建隧道。
 
 ## 测试
 
 ```bash
-pytest -q
+pytest -q                 # SOCKS5 隧道测试
+pytest -q wg_manager/tests  # WireGuard 管理平台测试
 ```
 
-## 安全与限制
+## 合规说明
 
-- 使用**预共享密钥**，不提供前向保密（PFS）；密钥泄露意味着历史流量可被解密。生产环境建议改用 Noise/IKEv2 之类带密钥交换的协议。
-- 没有重放保护与外部审计，请勿直接在公网暴露给不可信用户。
-- 仅实现 SOCKS5 CONNECT，不支持 UDP ASSOCIATE，也不支持 TUN/全局流量接管。
-- 每条 SOCKS 连接会新建一条 TCP 隧道，频繁短连接场景开销偏大；后续可加入连接复用。
+本项目是通用的网络加密与组网技术，仅可用于企业专线、远程办公、多分支组网、学习研究等合法场景。请遵守所在地区的法律法规，勿用于未授权访问。
 
 ## 路线图
 
-- [ ] UDP 支持（SOCKS5 UDP ASSOCIATE）
-- [ ] 隧道复用与多路流
-- [ ] 基于 Noise 的密钥交换与前向保密
-- [ ] Linux TUN 后端与路由管理
-- [ ] 连接限速、访问控制与流量统计
+- [x] WireGuard 密钥管理与配置生成
+- [x] Web 管理界面与状态监控
+- [ ] Peer 流量限速与配额
+- [ ] 配置模板与批量导入
+- [ ] OAuth/SSO 接入管理界面
+- [ ] 移动端配置二维码

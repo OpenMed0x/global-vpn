@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>global-vpn · WireGuard 管理平台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo">◈</span>
+    <div><h1>global-vpn</h1><p>WireGuard 网络管理平台</p></div>
+  </div>
+  <div class="header-meta">
+    <span id="auth-status" class="badge"></span>
+    <span id="api-status" class="badge">连接中…</span>
+  </div>
+</header>
+
+<div class="toast" id="toast"></div>
+
+<main>
+  <section class="card" id="token-card" style="display:none">
+    <h2>管理员令牌</h2>
+    <p class="muted">服务端设置了 WG_ADMIN_TOKEN，请输入后继续。</p>
+    <div class="row">
+      <input type="password" id="token-input" placeholder="Bearer token">
+      <button onclick="saveToken()">保存令牌</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>服务端设置</h2>
+      <button class="ghost" onclick="loadSettings()">刷新</button>
+    </div>
+    <div class="grid">
+      <label>接口名<input id="s-interface" disabled></label>
+      <label>监听端口<input id="s-listen_port" type="number"></label>
+      <label>虚拟地址段<input id="s-address"></label>
+      <label>公网端点（域名/IP:端口）<input id="s-public_host" placeholder="vpn.example.com:51820"></label>
+      <label>DNS<input id="s-dns"></label>
+      <label>MTU<input id="s-mtu" type="number"></label>
+      <label class="wide">客户端 AllowedIPs<input id="s-client_allowed_ips"></label>
+      <label class="wide">PostUp（可选）<input id="s-post_up" placeholder="iptables -t nat -A POSTROUTING ..."></label>
+      <label class="wide">PostDown（可选）<input id="s-post_down"></label>
+    </div>
+    <div class="keyline">
+      <span>服务端公钥：<code id="s-public_key">—</code></span>
+      <button class="ghost small" onclick="copyText(document.getElementById('s-public_key').textContent)">复制</button>
+    </div>
+    <div class="actions">
+      <button onclick="saveSettings()">保存设置</button>
+      <button class="danger ghost" onclick="regenServerKey()">重新生成服务端密钥</button>
+      <a class="btn" href="/api/server/config" download>下载 wg0.conf</a>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head"><h2>Peers（客户端）</h2><button onclick="loadPeers()">刷新状态</button></div>
+    <div class="add-peer">
+      <input id="p-name" placeholder="名称，如 alice-macbook">
+      <input id="p-allowed" placeholder="额外网段（可选），如 192.168.1.0/24">
+      <input id="p-notes" placeholder="备注（可选）">
+      <label class="check"><input type="checkbox" id="p-psk" checked> PresharedKey</label>
+      <button onclick="addPeer()">添加 Peer</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th>名称</th><th>地址</th><th>公钥</th><th>最近握手</th><th>流量 ↓ / ↑</th><th>状态</th><th>操作</th>
+        </tr></thead>
+        <tbody id="peer-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head"><h2>审计日志</h2><button class="ghost" onclick="loadAudit()">刷新</button></div>
+    <div id="audit-list" class="audit"></div>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
