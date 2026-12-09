@@ -1,0 +1,7 @@
+{
+  "server_host": "127.0.0.1",
+  "server_port": 8888,
+  "password": "replace-with-a-long-random-secret",
+  "socks_host": "127.0.0.1",
+  "socks_port": 1080
+}
